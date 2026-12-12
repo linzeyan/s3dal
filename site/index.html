@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>s3dal: the Amazon S3 API on a directory, S3, Azure Blob or GCS</title>
+<meta name="description" content="s3dal is an S3-compatible gateway in Rust. It serves the Amazon S3 API on top of a local directory, another S3 service, Azure Blob Storage or Google Cloud Storage through Apache OpenDAL, as one binary or an embeddable library.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="s3dal: the Amazon S3 API on storage you already have">
+<meta property="og:description" content="An S3-compatible gateway in Rust for a local directory, S3, Azure Blob or GCS. One binary, or a library.">
+<meta property="og:url" content="https://linzeyan.github.io/s3dal/">
+<meta property="og:image" content="https://linzeyan.github.io/s3dal/icon.svg">
+<meta name="theme-color" content="#0B5C55">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="#top"><img src="icon.svg" alt="" width="32" height="32">s3dal</a>
+    <nav aria-label="Sections">
+      <a href="#install">Install</a>
+      <a href="#features">Features</a>
+      <a href="#minio">vs MinIO</a>
+      <a href="#client">Client</a>
+      <a href="#guide">Guide</a>
+      <a href="https://github.com/linzeyan/s3dal">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <div class="hero">
+      <div>
+        <h1>The S3 API, in front of <em>storage you already have</em>.</h1>
+        <p class="lede">s3dal serves the Amazon S3 API on top of a local directory, an S3-compatible service, Azure Blob Storage or Google Cloud Storage. A bucket is a directory of the backend, an object a file under it. One Rust binary, or a library you embed.</p>
+        <div class="cta">
+          <a class="btn primary" href="#install">Get started</a>
+          <a class="btn ghost" href="https://github.com/linzeyan/s3dal">View on GitHub</a>
+        </div>
+        <span class="ver num">Latest release v0.4.0 · Apache-2.0</span>
+      </div>
+      <aside class="flow" aria-label="How s3dal is layered">
+        <h2>One request, three layers</h2>
+<pre>aws --endpoint-url http://localhost:9000 \
+    s3 ls s3://photos</pre>
+        <div class="strata">
+          <div>s3s <small>routing, SigV4, XML</small></div>
+          <div>s3dal <small>S3Dal implements s3s::S3</small></div>
+          <div>OpenDAL <small>fs · s3 · azblob · gcs</small></div>
+        </div>
+        <p>s3s handles the protocol, OpenDAL handles storage. Durability is the backend's.</p>
+      </aside>
+    </div>
+  </main>
+</div>
+
+<section id="install">
+  <div class="wrap">
+    <h2>Install and run</h2>
+    <p class="sub">Pick one. The S3 API listens on port 9000, the web console on 9001.</p>
+    <div class="tabs">
+      <div class="step">
+        <h3>Docker Compose</h3>
+<pre>curl -LO https://raw.githubusercontent.com/linzeyan/s3dal/main/docker-compose.yml
+printf 'S3DAL_ACCESS_KEY=admin\nS3DAL_SECRET_KEY=%s\n' "$(openssl rand -hex 20)" >.env
+docker compose up -d</pre>
+        <p>Objects are kept in the volume <code>data</code>, the config file in the volume <code>config</code>. The key pair in <code>.env</code> signs in to the console.</p>
+      </div>
+      <div class="step">
+        <h3>Docker</h3>
+<pre>docker run -d --name s3dal -p 9000:9000 -v s3dal-data:/data \
+    -e S3DAL_ACCESS_KEY=my-access-key -e S3DAL_SECRET_KEY=my-secret-key \
+    ghcr.io/linzeyan/s3dal:latest</pre>
+        <p>Add <code>-e S3DAL_CONSOLE_ADDRESS=0.0.0.0:9001 -p 9001:9001</code> for the console.</p>
+      </div>
+      <div class="step">
+        <h3>Binary</h3>
+<pre>cargo install --locked s3dal          # needs Rust 1.96 or later
+export S3DAL_ACCESS_KEY=my-access-key S3DAL_SECRET_KEY=my-secret-key
+s3dal serve --backend fs --backend-opt root=/srv/s3dal --console-address 127.0.0.1:9001</pre>
+        <p>Listens on <code>127.0.0.1:9000</code>; <code>--address 0.0.0.0:9000</code> accepts remote clients. The directory must be on a filesystem with user xattrs.</p>
+      </div>
+    </div>
+    <p class="note">Then point any S3 client at it, path style, region <code>us-east-1</code>. The <a href="https://github.com/linzeyan/s3dal/blob/main/guide/clients.md">Clients guide</a> has the aws CLI, rclone and SDK settings. To serve an S3, Azure Blob or GCS bucket instead, see <a href="https://github.com/linzeyan/s3dal/blob/main/guide/backends.md">Backends</a>.</p>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <h2>What it does</h2>
+    <p class="sub">A gateway, not a storage system: no sidecar files, no database. Metadata the backend cannot store natively goes into its user metadata (xattrs on fs).</p>
+    <div class="grid three">
+      <div class="card"><h3>The S3 API clients use</h3><p>Buckets, objects, multipart uploads, listings with any delimiter, checksums, conditional requests, presigned URLs and POST forms, HTTPS with HTTP/2. What s3dal does not have, it refuses with <code>NotImplemented</code>.</p></div>
+      <div class="card"><h3>Four backends</h3><p>A local directory, an S3-compatible service, Azure Blob Storage or Google Cloud Storage, through Apache OpenDAL.</p></div>
+      <div class="card"><h3>Web console</h3><p>Browse, upload and share objects, manage key pairs and settings, and watch a dashboard of the last hour.</p></div>
+      <div class="card"><h3>Image thumbnails</h3><p><code>?x-s3dal-thumbnail=256</code> on a GET, presigned URLs included. Made once and kept in the backend.</p></div>
+      <div class="card"><h3>Changes while it runs</h3><p>Edit the config file, or save in the console: key pairs and most settings apply without a restart.</p></div>
+      <div class="card"><h3>Small to run</h3><p>One binary of about 25 MB; a Docker image for amd64 and arm64 of about 22 MiB to download.</p></div>
+    </div>
+    <p class="note">Also: public buckets, bucket quotas, versioning, lifecycle rules, webhook event notifications, cold tiers, Prometheus metrics at <code>/_s3dal/metrics</code>, and structured logs that can be forwarded to Graylog, Elasticsearch, syslog, OpenTelemetry or Splunk. As a library, <code>s3dal::S3Dal</code> implements the <code>s3s::S3</code> trait, so another service can embed it.</p>
+  </div>
+</section>
+
+<section id="minio">
+  <div class="wrap">
+    <h2>Compared with MinIO</h2>
+    <p class="sub">s3dal fits when the storage is already there and what is missing is the S3 API in front of it: a disk on one server, a bucket of another cloud, a dev or CI environment. It is no fit for multi-tenant storage.</p>
+    <div class="tablewrap">
+    <table>
+      <thead><tr><th></th><th>s3dal</th><th>MinIO</th></tr></thead>
+      <tbody>
+        <tr><td>Stores objects on</td><td>A directory, or an S3, Azure Blob or GCS bucket you already have</td><td>Drives it manages itself</td></tr>
+        <tr><td>Durability</td><td>The backend's</td><td>Erasure coding across drives and nodes</td></tr>
+        <tr><td>Users, IAM policies</td><td>Key pairs limited to buckets or folders, read-only, write-only or read-write, with an optional expiry; no policies</td><td>Yes</td></tr>
+        <tr><td>Versioning</td><td>Yes, on every backend, in the console too</td><td>Yes</td></tr>
+        <tr><td>Lifecycle</td><td>Expiration, noncurrent version expiration and multipart abort rules by prefix and size, applied daily; transitions into cold tiers; no tag filters</td><td>Yes</td></tr>
+        <tr><td>Event notifications</td><td>To webhooks, signed with HMAC if asked, retried for a while, then dropped; no queue on disk</td><td>Webhooks, queues, databases, with a queue on disk</td></tr>
+        <tr><td>Object lock, encryption</td><td>No</td><td>Yes</td></tr>
+        <tr><td>Web console</td><td>Objects, key pairs, settings, a dashboard of the last hour</td><td>Yes</td></tr>
+        <tr><td>Metrics</td><td>Prometheus, at <code>/_s3dal/metrics</code></td><td>Prometheus</td></tr>
+        <tr><td>License</td><td>Apache-2.0</td><td>AGPL-3.0</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="note"><a href="https://github.com/linzeyan/s3dal/blob/main/guide/differences.md">Differences from Amazon S3</a> lists what clients may notice.</p>
+  </div>
+</section>
+
+<section id="client">
+  <div class="wrap">
+    <h2>A client in the same binary</h2>
+    <p class="sub"><code>s3dal ls</code>, <code>cp</code>, <code>rm</code> and more work against any S3 endpoint.</p>
+    <div class="step">
+<pre>s3dal mb s3://photos
+s3dal cp ./holiday.jpg s3://photos/2026/
+s3dal ls -r s3://photos</pre>
+      <p>The connection comes from <code>--endpoint</code> (default <code>http://127.0.0.1:9000</code>), <code>--access-key</code>, <code>--secret-key</code> and <code>--region</code>, or the <code>S3DAL_*</code> variables. Inside the container, <code>docker exec s3dal s3dal ls</code> needs no arguments.</p>
+    </div>
+  </div>
+</section>
+
+<section id="guide">
+  <div class="wrap">
+    <h2>Read the guide</h2>
+    <p class="sub">The full documentation lives in the repository, next to the code.</p>
+    <ul class="links">
+      <li><a href="https://github.com/linzeyan/s3dal/blob/main/guide/backends.md">Backends<span>fs, S3, Azure Blob and GCS, and their options</span></a></li>
+      <li><a href="https://github.com/linzeyan/s3dal/blob/main/guide/clients.md">Clients<span>aws CLI, rclone and SDK settings</span></a></li>
+      <li><a href="https://github.com/linzeyan/s3dal/blob/main/guide/operations.md">Running s3dal<span>Docker, health checks, metrics, logs, HTTP/2, timeouts and shutdown</span></a></li>
+      <li><a href="https://github.com/linzeyan/s3dal/blob/main/guide/differences.md">Differences from Amazon S3<span>What clients may notice</span></a></li>
+      <li><a href="https://github.com/linzeyan/s3dal/blob/main/guide/compatibility.md">S3 API coverage<span>The operations, the tests, and the ceph s3-tests results</span></a></li>
+      <li><a href="https://github.com/linzeyan/s3dal/blob/main/CHANGELOG.md">Changelog<span>What changed in each release</span></a></li>
+    </ul>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <p>Apache License 2.0; see <a href="https://github.com/linzeyan/s3dal/blob/main/LICENSE">LICENSE</a>. s3dal includes code adapted from s3s, listed in <a href="https://github.com/linzeyan/s3dal/blob/main/NOTICE">NOTICE</a>. The Docker image carries the license texts of every crate compiled into the binary in <code>/usr/share/doc/s3dal/THIRD-PARTY-LICENSES</code>.</p>
+    <p><a href="https://github.com/linzeyan/s3dal">github.com/linzeyan/s3dal</a> · <a href="https://github.com/linzeyan/s3dal/blob/main/CONTRIBUTING.md">Contributing</a></p>
+  </div>
+</footer>
+</body>
+</html>
