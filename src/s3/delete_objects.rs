@@ -1,7 +1,7 @@
 //! DeleteObjects: each key is deleted exactly as DeleteObject deletes it, and failures are
 //! reported per key instead of failing the request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use futures::StreamExt;
 use s3s::dto::*;
@@ -26,7 +26,7 @@ pub(super) async fn delete_objects(
     let origin = Origin::of(&req);
     let input = req.input;
     naming::require_bucket(dal, &input.bucket).await?;
-    let objects = input.delete.objects;
+    let mut objects = input.delete.objects;
     // AWS rejects an empty or oversized list as not matching its schema.
     if !(1..=MAX_KEYS).contains(&objects.len()) {
         return Err(s3_error!(
@@ -54,10 +54,18 @@ pub(super) async fn delete_objects(
     let origin = &origin;
     // The tier objects of the cold objects removed, deleted in one batch per tier at the end.
     let removals = &Removals::default();
-    // `buffered` keeps request order, so the response lists keys in the order they were sent.
-    let results: Vec<_> = futures::stream::iter(objects)
+    // A key's versions are listed, and so sent, newest first. Deleted in that order, each one
+    // would make the next the current version, a copy on object stores, only to delete it too.
+    let versions = objects.iter().all(|o| o.version_id.is_some());
+    if versions {
+        objects.reverse();
+    }
+    let listed = &listed(dal, bucket, &objects).await;
+    // `buffered` keeps the order, so the response lists keys in the order they were sent.
+    let mut results: Vec<_> = futures::stream::iter(objects)
         .map(|object| async move {
-            let result = delete_one(dal, bucket, &object, state, tracked, removals).await;
+            let listed = listed.get(&object.key).map(Vec::as_slice);
+            let result = delete_one(dal, bucket, &object, listed, state, tracked, removals).await;
             if let Ok(Outcome {
                 change: Some((kind, removed)),
                 version,
@@ -75,6 +83,9 @@ pub(super) async fn delete_objects(
         .buffered(CONCURRENCY)
         .collect()
         .await;
+    if versions {
+        results.reverse();
+    }
     removals.run(dal).await;
 
     // A batch usually empties a few directories of many keys. Pruning after each key cost two
@@ -121,6 +132,31 @@ pub(super) async fn delete_objects(
     }))
 }
 
+/// The archived versions of the keys that more than one version of is to be deleted of, each
+/// listed once rather than again for every version. One that cannot be listed is left out, and
+/// its deletes say why.
+async fn listed(
+    dal: &S3Dal,
+    bucket: &str,
+    objects: &[ObjectIdentifier],
+) -> HashMap<String, Vec<version::Entry>> {
+    let mut versions: HashMap<&str, usize> = HashMap::new();
+    for object in objects.iter().filter(|o| o.version_id.is_some()) {
+        *versions.entry(&object.key).or_default() += 1;
+    }
+    versions.retain(|key, n| *n > 1 && naming::validate_key(key).is_ok());
+    let keys: Vec<String> = versions.into_keys().map(str::to_owned).collect();
+    futures::stream::iter(keys)
+        .map(|key| async move {
+            let entries = version::entries(dal, bucket, &key).await.ok()?;
+            Some((key, entries))
+        })
+        .buffer_unordered(CONCURRENCY)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
+}
+
 /// What deleting one entry did.
 struct Outcome {
     /// Something was deleted that may have emptied directories, which the caller prunes once
@@ -141,6 +177,7 @@ async fn delete_one(
     dal: &S3Dal,
     bucket: &str,
     object: &ObjectIdentifier,
+    listed: Option<&[version::Entry]>,
     state: Versioning,
     tracked: bool,
     removals: &Removals,
@@ -148,7 +185,7 @@ async fn delete_one(
     // Only a delete that succeeded hands its tier objects to the batch: one that failed part
     // way may have left the stub that names them.
     let mine = Removals::default();
-    let outcome = delete_noting(dal, bucket, object, state, tracked, &mine).await?;
+    let outcome = delete_noting(dal, bucket, object, listed, state, tracked, &mine).await?;
     removals.absorb(mine);
     Ok(outcome)
 }
@@ -157,6 +194,7 @@ async fn delete_noting(
     dal: &S3Dal,
     bucket: &str,
     object: &ObjectIdentifier,
+    listed: Option<&[version::Entry]>,
     state: Versioning,
     tracked: bool,
     removals: &Removals,
@@ -190,6 +228,7 @@ async fn delete_noting(
         bucket,
         &object.key,
         version_id,
+        listed,
         cond,
         state,
         tracked,

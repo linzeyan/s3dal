@@ -16,9 +16,9 @@ use uuid::Uuid;
 use super::{parse_upload_id, record, remove_dir, upload_dir, uploads_dir};
 use crate::S3Dal;
 use crate::backend::RESERVED_ROOT;
-use crate::s3::bucket_state;
 use crate::s3::lifecycle::{self, Lifecycle};
 use crate::s3::naming::{bucket_dir, validate_bucket_name};
+use crate::s3::{bucket_state, fs};
 
 /// Removes every stale upload directory and returns how many it removed. One that cannot be
 /// read or removed is logged and left for the next sweep. The active uploads it keeps become
@@ -99,15 +99,12 @@ async fn sweep_bucket(
         now,
     };
     let dir = uploads_dir(bucket);
-    let entries = match dal.op.list(&dir).await {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok((0, 0)),
-        Err(err) => return Err(err).context("cannot list the bucket's uploads"),
-    };
+    let names = fs::names(&dal.op, &dir)
+        .await
+        .context("cannot list the bucket's uploads")?;
     let (mut removed, mut active) = (0, 0);
-    for entry in entries {
-        let Some(id) = entry
-            .name()
+    for name in names {
+        let Some(id) = name
             .strip_suffix('/')
             .and_then(|name| parse_upload_id(name).ok())
         else {

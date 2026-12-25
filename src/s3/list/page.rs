@@ -37,17 +37,35 @@ impl Query {
             .is_none_or(|marker| name > marker)
     }
 
-    /// Whether a key below `dir` (a directory path ending in `/`) can reach the page. Every such
-    /// key starts with `dir`, so it can match the prefix only if one of the two contains the
-    /// other, and it can follow the marker only if `dir` does or `dir` is a prefix of the marker.
-    pub fn may_list_below(&self, dir: &str) -> bool {
+    pub fn bounds(&self) -> Bounds {
+        Bounds {
+            prefix: self.prefix.clone(),
+            from: self.start_after.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// What a listing can take from the directories it reads: files that start with `prefix` and do
+/// not sort before `from`, and directories that may hold one.
+#[derive(Debug, Clone)]
+pub(super) struct Bounds {
+    pub prefix: String,
+    pub from: String,
+}
+
+impl Bounds {
+    /// `path` is a file's, or a directory's, ending in `/`. Every key below a directory starts
+    /// with its path, so it can match the prefix only if one of the two contains the other, and
+    /// it can follow `from` only if the directory does or is a prefix of it.
+    pub fn hold(&self, path: &str) -> bool {
         let prefix = self.prefix.as_str();
-        let matches_prefix = dir.starts_with(prefix) || prefix.starts_with(dir);
-        let before_start = self
-            .start_after
-            .as_deref()
-            .is_some_and(|marker| dir < marker && !marker.starts_with(dir));
-        matches_prefix && !before_start
+        let from = self.from.as_str();
+        if path.ends_with('/') {
+            (path.starts_with(prefix) || prefix.starts_with(path))
+                && (path >= from || from.starts_with(path))
+        } else {
+            path.starts_with(prefix) && path >= from
+        }
     }
 }
 
@@ -353,13 +371,12 @@ mod tests {
             for dir in &dirs {
                 for &marker in &markers {
                     let q = query(prefix, true, marker, 1000);
-                    if q.may_list_below(dir) {
-                        continue;
-                    }
+                    let bounds = q.bounds();
                     for suffix in &suffixes {
                         let key = format!("{dir}{suffix}");
                         let listable = key.starts_with(prefix.as_str()) && q.is_after_start(&key);
-                        assert!(!listable, "{key:?} lost: dir {dir:?}, {q:?}");
+                        let read = bounds.hold(dir) && (key.ends_with('/') || bounds.hold(&key));
+                        assert!(!listable || read, "{key:?} lost: dir {dir:?}, {q:?}");
                     }
                 }
             }

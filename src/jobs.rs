@@ -244,17 +244,17 @@ impl Runner {
 
     /// Runs every job that is on, when due and while this runner holds its lease, until the
     /// process ends. A job is due at once when the runner starts or takes its lease over, which
-    /// catches up on what was missed while no one ran it.
+    /// catches up on what was missed while no one ran it. Each on its own: moving a bucket into
+    /// a tier can take hours, and the counts quotas are enforced against must not wait for it.
     pub async fn run(self) {
+        futures::future::join_all(JOBS.iter().map(|job| self.run_when_due(job))).await;
+    }
+
+    async fn run_when_due(&self, job: &Job) {
         let tick = self.lease / 3;
-        let mut due: Vec<Instant> = vec![Instant::now(); JOBS.len()];
+        let mut due = Instant::now();
         loop {
-            for (job, due) in JOBS.iter().zip(due.iter_mut()) {
-                // Off here: the lease is left to expire, for an instance where the job is on.
-                let Some(every) = (job.every)(&self.dal) else {
-                    self.dal.metrics().set_lease_held(job.name, false);
-                    continue;
-                };
+            if let Some(every) = (job.every)(&self.dal) {
                 let held = match self.hold(job.name, SystemTime::now()).await {
                     Ok(held) => held,
                     Err(err) => {
@@ -264,13 +264,14 @@ impl Runner {
                 };
                 self.dal.metrics().set_lease_held(job.name, held);
                 if !held {
-                    *due = Instant::now();
-                    continue;
-                }
-                if Instant::now() >= *due {
+                    due = Instant::now();
+                } else if Instant::now() >= due {
                     self.run_job(job, tick).await;
-                    *due = Instant::now() + every;
+                    due = Instant::now() + every;
                 }
+            } else {
+                // Off here: the lease is left to expire, for an instance where the job is on.
+                self.dal.metrics().set_lease_held(job.name, false);
             }
             tokio::time::sleep(tick).await;
         }

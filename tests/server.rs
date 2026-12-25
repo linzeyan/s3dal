@@ -2,6 +2,7 @@ mod common;
 
 use std::future::poll_fn;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -24,7 +25,7 @@ use s3dal::config::{Cli, KeyPair};
 use s3dal::live::Live;
 use s3dal::{Profile, Settings, server};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
@@ -2234,4 +2235,78 @@ async fn a_renewed_certificate_is_served_without_a_restart() {
     live.reload().unwrap();
     // Verified against the new certificate alone, so this connects only if it is presented.
     tls_connect(addr, &new, &[b"http/1.1"]).await;
+}
+
+#[tokio::test]
+async fn regression_fb20261225c_a_forwarded_debug_log_does_not_feed_itself() {
+    // At debug the HTTP client that sends the log logs each of its own requests: every batch
+    // sent made the next one, thousands of requests a second from a server with nothing to do.
+    let collector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("ndjson+http://{}/log", collector.local_addr().unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let _server = tokio::process::Command::new(env!("CARGO_BIN_EXE_s3dal"))
+        .args(["serve", "--backend", "fs", "--address", "127.0.0.1:0"])
+        .arg("--backend-opt")
+        .arg(format!("root={}", root.path().display()))
+        .args(["--log-level", "debug", "--log-forward", &to])
+        .env_clear()
+        .env("S3DAL_ACCESS_KEY", ACCESS_KEY)
+        .env("S3DAL_SECRET_KEY", SECRET_KEY)
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = collector.accept().await.unwrap();
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut read = Vec::new();
+                loop {
+                    let head = loop {
+                        if let Some(at) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        if conn.read_buf(&mut read).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    };
+                    let len: usize = String::from_utf8_lossy(&read[..head])
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+                        .unwrap_or(0);
+                    while read.len() < head + len {
+                        if conn.read_buf(&mut read).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    read.drain(..head + len);
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                    if conn.write_all(answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let started = std::time::Instant::now();
+    while sent.load(Ordering::Relaxed) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "no log arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // What starting up logged is through.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = sent.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let posts = sent.load(Ordering::Relaxed) - before;
+    assert!(posts < 20, "{posts} requests in two seconds of nothing");
 }

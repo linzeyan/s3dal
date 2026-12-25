@@ -11,7 +11,7 @@ use super::{parse_upload_id, upload_dir, uploads_dir};
 use crate::S3Dal;
 use crate::error::{Ctx, map};
 use crate::s3::list::url_encode;
-use crate::s3::{acl, naming};
+use crate::s3::{acl, fs, naming};
 
 /// AWS's default and cap for max-parts and max-uploads.
 const MAX_PAGE: usize = 1000;
@@ -39,13 +39,11 @@ pub(in crate::s3) async fn list_parts(
     let after = i64::from(input.part_number_marker.unwrap_or(0));
 
     let dir = upload_dir(&input.bucket, id);
-    let mut numbers: Vec<u32> = dal
-        .op
-        .list(&dir)
+    let mut numbers: Vec<u32> = fs::names(&dal.op, &dir)
         .await
         .map_err(|err| map(err, Ctx::Other))?
         .iter()
-        .filter_map(|entry| record::manifest_part(entry.name()))
+        .filter_map(|name| record::manifest_part(name))
         .filter(|&n| i64::from(n) > after)
         .collect();
     numbers.sort_unstable();
@@ -207,13 +205,11 @@ struct Listed {
 /// Every upload of the bucket in listing order: by key, then by initiation time. The id breaks
 /// ties, so pages never shift between requests.
 async fn load_uploads(dal: &S3Dal, bucket: &str) -> S3Result<Vec<Listed>> {
-    let ids: Vec<_> = dal
-        .op
-        .list(&uploads_dir(bucket))
+    let ids: Vec<_> = fs::names(&dal.op, &uploads_dir(bucket))
         .await
         .map_err(|err| map(err, Ctx::Other))?
         .iter()
-        .filter_map(|entry| parse_upload_id(entry.name().strip_suffix('/')?).ok())
+        .filter_map(|name| parse_upload_id(name.strip_suffix('/')?).ok())
         .collect();
     let mut uploads: Vec<Listed> = futures::stream::iter(ids)
         .map(|id| async move {

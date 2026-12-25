@@ -5,8 +5,10 @@
 
 #[cfg(unix)]
 use std::collections::HashMap;
+use std::io;
 #[cfg(unix)]
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 #[cfg(unix)]
 use std::ops::Range;
 use std::path::Path;
@@ -34,6 +36,90 @@ pub(super) async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(read).await.map_err(|join| {
         opendal::Error::new(opendal::ErrorKind::Unexpected, "blocking task failed").set_source(join)
     })?
+}
+
+/// The names of the files and directories in the backend directory `dir`, a directory's ending
+/// in `/`, in no order; none if it is not there. For any backend: on fs one trip to the blocking
+/// pool, where OpenDAL's list takes two per entry (see [`each_entry`]).
+pub(super) async fn names(op: &Operator, dir: &str) -> opendal::Result<Vec<String>> {
+    if is_fs(op) {
+        let (root, dir) = (std::path::PathBuf::from(op.info().root()), dir.to_owned());
+        return blocking(move || {
+            let mut names = Vec::new();
+            each_entry(&root, &dir, |path| {
+                names.push(path[dir.len()..].to_owned());
+                ControlFlow::Continue(())
+            })
+            .map_err(new_std_io_error)?;
+            Ok(names)
+        })
+        .await;
+    }
+    match op.list(dir).await {
+        Ok(listed) => Ok(listed
+            .iter()
+            .filter(|entry| entry.path() != dir)
+            .map(|entry| entry.name().to_owned())
+            .collect()),
+        Err(err) if err.kind() == opendal::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Calls `found` with the path of each file and directory in the backend directory `path`, named
+/// as OpenDAL lists them, a directory's ending in `/`, until it breaks. Read straight from the
+/// filesystem, so on the blocking pool only.
+///
+/// OpenDAL's fs lister stats every entry, each in a blocking task of its own, for a size and
+/// mtime the listing never uses: fs keeps the ETag in xattrs, so every key a page returns is
+/// stat'ed again anyway. The walk reads whole directories, so each page of a 10,000-key
+/// directory paid 10,000 such stats, where readdir alone gives names and types. The lister also
+/// trims trailing whitespace off a directory's name, so the keys below `a /` were never listed.
+pub(super) fn each_entry(
+    root: &Path,
+    path: &str,
+    mut found: impl FnMut(&str) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let entries = match std::fs::read_dir(root.join(path)) {
+        Ok(entries) => entries,
+        // As OpenDAL lists them: a directory that is gone, or a file, holds nothing.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    let mut full = path.to_owned();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        // Keys are UTF-8, so no other name can be an object or lead to one.
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // Not followed, as OpenDAL does not: a symlink is neither, and is no object.
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if !file_type.is_dir() && !file_type.is_file() {
+            continue;
+        }
+        full.truncate(path.len());
+        full.push_str(name);
+        if file_type.is_dir() {
+            full.push('/');
+        }
+        if found(&full).is_break() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// What OpenDAL's fs `stat` returns for `path`, read the same way (metadata following links,

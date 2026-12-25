@@ -59,7 +59,7 @@ export function objectPath(bucket, key = "") {
 }
 
 function escapeXml(s) {
-  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  return s.replace(/[&<>"'\r]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
 // Within a key: the latest first, then newest to oldest. S3 sends versions and delete markers
@@ -359,10 +359,11 @@ export class S3 {
     return out.sort(byKeyThenNewest);
   }
 
-  // Deletes versions and markers, up to 1000, in one request. Answers with those it could not.
-  async deleteVersions(bucket, entries) {
+  // Deletes objects, or versions and markers where an entry names one, up to 1000 in one request.
+  // Answers with those it could not.
+  async deleteObjects(bucket, entries) {
     const body = "<Delete><Quiet>true</Quiet>" +
-      entries.map((e) => `<Object><Key>${escapeXml(e.key)}</Key><VersionId>${escapeXml(e.versionId)}</VersionId></Object>`).join("") +
+      entries.map((e) => `<Object><Key>${escapeXml(e.key)}</Key>${e.versionId ? `<VersionId>${escapeXml(e.versionId)}</VersionId>` : ""}</Object>`).join("") +
       "</Delete>";
     const res = await this.request("POST", objectPath(bucket), { query: [["delete", ""]], body });
     return children(xml(await res.text()), "Error").map((e) => ({ key: text(e, "Key"), code: text(e, "Code"), message: text(e, "Message") }));

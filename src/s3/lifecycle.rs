@@ -14,7 +14,7 @@
 //! creation (or the version's becoming noncurrent, or the upload's start) plus N days. Each bucket
 //! is applied once a day, so an object goes during the day its rule names, not at its midnight.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1110,8 +1110,8 @@ impl Run<'_> {
             {
                 continue;
             }
-            // fs lists names only; the object stores list sizes and times too, but those of a
-            // stub are an empty object's: its size, time and class are in its metadata.
+            // Those listed for a stub are an empty object's: its size, time and class are in its
+            // metadata.
             let listed = entry.metadata();
             let stub_like = tiered && listed.content_length() == 0;
             let (size, created, class) = match listed.last_modified() {
@@ -1217,6 +1217,7 @@ impl Run<'_> {
                 self.bucket,
                 &c.key,
                 None,
+                None,
                 cond,
                 self.state,
                 self.tracked,
@@ -1321,7 +1322,7 @@ impl Run<'_> {
         });
         let tiered = self.dal.has_tiers();
         let (mut versions, mut markers, mut moved) = (0, 0, 0);
-        let mut removed = Vec::new();
+        let mut removed = HashSet::new();
         for (newer, e) in entries.iter().enumerate().skip(first_noncurrent) {
             let newer = newer - first_noncurrent;
             let since = e.made();
@@ -1354,8 +1355,8 @@ impl Run<'_> {
                 })
             });
             if expired {
-                if self.remove(key, e).await? {
-                    removed.push(e.path.clone());
+                if self.remove(key, e, &entries).await? {
+                    removed.insert(e.path.clone());
                     if e.marker {
                         markers += 1;
                     } else {
@@ -1383,21 +1384,28 @@ impl Run<'_> {
                 r.matches(key, 0)
                     && (r.removes_lone_markers() || r.expiry(made).is_some_and(|at| self.now >= at))
             });
-            if expired && self.remove(key, marker).await? {
+            if expired && self.remove(key, marker, &entries).await? {
                 markers += 1;
             }
         }
         Ok((versions, markers, moved))
     }
 
-    /// Removes one archived version or marker for good. Whether it was there to remove.
-    async fn remove(&self, key: &str, entry: &version::Entry) -> S3Result<bool> {
+    /// Removes one archived version or marker of those `listed` for good. Whether it was there
+    /// to remove.
+    async fn remove(
+        &self,
+        key: &str,
+        entry: &version::Entry,
+        listed: &[version::Entry],
+    ) -> S3Result<bool> {
         let removals = Removals::default();
         let deleted = version::delete(
             self.dal,
             self.bucket,
             key,
             Some(&entry.id),
+            Some(listed),
             DeleteCondition::default(),
             self.state,
             self.tracked,

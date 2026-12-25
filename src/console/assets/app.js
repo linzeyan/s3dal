@@ -102,6 +102,17 @@ function errorState(err, retry) {
     h("button", { class: "button", onclick: retry }, icon("refresh"), "Try again"));
 }
 
+// Makes `nodes` the children of `parent`, moving only those out of place.
+function arrange(parent, nodes) {
+  const wanted = new Set(nodes);
+  for (const el of [...parent.children]) if (!wanted.has(el)) el.remove();
+  let at = parent.firstChild;
+  for (const node of nodes) {
+    if (node === at) at = at.nextSibling;
+    else parent.insertBefore(node, at);
+  }
+}
+
 async function pool(items, size, fn) {
   let i = 0;
   const worker = async () => {
@@ -367,7 +378,7 @@ async function emptyBucket(name) {
       waiting.say(removed ? `${removed.toLocaleString()} removed…` : "Listing what the bucket holds…");
       const page = await s3.listVersions(name, "", { delimiter: "" });
       if (!page.versions.length) return;
-      const failed = await s3.deleteVersions(name, page.versions);
+      const failed = await s3.deleteObjects(name, page.versions);
       // A page of which nothing could be removed would be read again forever.
       if (failed.length === page.versions.length) {
         const err = new Error(failed[0].message || `${failed.length} versions could not be deleted`);
@@ -918,13 +929,14 @@ function browserView(bucket, prefix) {
   paintToggle();
   function setView(on) {
     grid = on;
+    drawn.clear();
     localStorage.setItem(VIEW, on ? "grid" : "list");
     paintToggle();
     paint();
   }
-  // A presigned thumbnail URL per object and ETag, kept while the page is open: a paint, which
-  // every click on a checkbox makes, then asks for the same URL, which the browser has cached.
-  // Signed for an hour and taken again after 50 minutes, before a tile could get one expired.
+  // A presigned thumbnail URL per object and ETag, kept while the page is open: a tile drawn
+  // again asks for the same URL, which the browser has cached. Signed for an hour and taken
+  // again after 50 minutes, before a tile could get one expired.
   const thumbUrls = new Map();
   const noThumbnail = new Set();
   function thumbnailUrl(key, etag, size) {
@@ -996,7 +1008,7 @@ function browserView(bucket, prefix) {
       const keys = visible().filter((e) => !e.deleted).map((e) => e.key);
       if (selectAll.checked) keys.forEach((k) => state.selected.add(k));
       else state.selected.clear();
-      paint();
+      mark();
     },
   });
   table.append(h("thead", {}, h("tr", {},
@@ -1021,27 +1033,33 @@ function browserView(bucket, prefix) {
     return [...folders, ...objects].filter((e) => !state.filter || displayName(e.key, prefix).toLowerCase().includes(state.filter));
   }
 
-  function paint() {
-    const rows = visible();
-    // A key whose latest version is a delete marker is not selectable: deleting it again would
-    // only stack another marker.
-    const selectable = rows.filter((r) => !r.deleted);
+  // What is on the page for each key, in the view shown: { entry, nodes, check }. A paint reuses
+  // it, so filtering or loading another page makes only the rows that were not there.
+  const drawn = new Map();
+  function draw(entry) {
+    const kept = drawn.get(entry.key);
+    if (kept && kept.entry.empty === entry.empty && kept.entry.versions?.length === entry.versions?.length) return kept;
     // The grid shows each key once, as the latest version; its versions are in its details.
-    if (grid) tiles.replaceChildren(...rows.map(tile));
-    else tbody.replaceChildren(...rows.flatMap((e) => [row(e), ...(e.versions ?? []).map((v) => versionRow(e, v))]));
-    const listing = grid ? tiles : table;
-    const n = state.selected.size;
-    deleteButton.hidden = n === 0 || !writable;
-    deleteButton.lastChild.textContent = n ? `Delete ${n}` : "Delete";
-    selectAll.checked = selectable.length > 0 && selectable.every((r) => state.selected.has(r.key));
-    selectAll.indeterminate = n > 0 && !selectAll.checked;
+    const nodes = grid ? [tile(entry)] : [row(entry), ...(entry.versions ?? []).map((v) => versionRow(entry, v))];
+    const made = { entry, nodes, check: nodes[0].querySelector("input") };
+    drawn.set(entry.key, made);
+    return made;
+  }
+
+  // The rows shown, as `draw` made them.
+  let shown = [];
+  function paint() {
+    shown = visible().map(draw);
+    arrange(grid ? tiles : tbody, shown.flatMap((d) => d.nodes));
+    mark();
     versionsSwitch.hidden = !state.versioning;
     const keys = listingVersions() ? new Set(state.versions.map((v) => v.key)).size : state.objects.length;
     const total = state.folders.length + keys;
     const versions = listingVersions() ? ` · ${state.versions.length.toLocaleString()} version${state.versions.length === 1 ? "" : "s"}` : "";
     count.textContent = `${total.toLocaleString()} item${total === 1 ? "" : "s"}${versions}${state.next ? " loaded" : ""}`;
     footer.replaceChildren(count, state.next ? more : "");
-    if (!rows.length && !state.filter) {
+    const listing = grid ? tiles : table;
+    if (!shown.length && !state.filter) {
       body.replaceChildren(writable
         ? emptyState("folder", prefix ? "This folder is empty" : "This bucket is empty",
           "Drop files anywhere on this page, or use Upload.",
@@ -1052,13 +1070,33 @@ function browserView(bucket, prefix) {
     }
   }
 
+  // Shows what is selected and which entry's details are open.
+  function mark() {
+    // A key whose latest version is a delete marker is not selectable: deleting it again would
+    // only stack another marker.
+    let selectable = 0, checked = 0;
+    for (const { entry, nodes, check } of shown) {
+      const on = state.selected.has(entry.key);
+      nodes[0].classList.toggle("selected", on);
+      nodes[0].classList.toggle("active", state.active === entry.key);
+      if (!check) continue;
+      check.checked = on;
+      selectable++;
+      if (on) checked++;
+    }
+    const n = state.selected.size;
+    deleteButton.hidden = n === 0 || !writable;
+    deleteButton.lastChild.textContent = n ? `Delete ${n}` : "Delete";
+    selectAll.checked = selectable > 0 && checked === selectable;
+    selectAll.indeterminate = n > 0 && !selectAll.checked;
+  }
+
   // A tile of the grid: the thumbnail of an image, or an icon, over the name and size.
   function tile(e) {
     const name = displayName(e.key, prefix).replace(/\/$/, "");
-    const checked = state.selected.has(e.key);
     const check = !e.deleted && h("input", {
-      type: "checkbox", class: "tile-check", checked, "aria-label": `Select ${name}`,
-      onchange: () => { check.checked ? state.selected.add(e.key) : state.selected.delete(e.key); paint(); },
+      type: "checkbox", class: "tile-check", "aria-label": `Select ${name}`,
+      onchange: () => { check.checked ? state.selected.add(e.key) : state.selected.delete(e.key); mark(); },
     });
     const etag = e.etag ?? e.versions?.[0]?.etag ?? "";
     const art = h("div", { class: "tile-art" },
@@ -1071,7 +1109,7 @@ function browserView(bucket, prefix) {
     const main = e.folder
       ? h("a", { class: "tile-main", href: bucketHref(bucket, e.key) }, label)
       : h("button", { class: "tile-main link-button", type: "button", onclick: () => openDetails(e) }, label);
-    return h("li", { class: ["tile", checked && "selected", state.active === e.key && "active", e.deleted && "deleted"].filter(Boolean).join(" ") }, main, check);
+    return h("li", { class: `tile${e.deleted ? " deleted" : ""}` }, main, check);
   }
 
   // The name is the tile's text right under the picture, so the picture's alt is empty rather
@@ -1092,17 +1130,16 @@ function browserView(bucket, prefix) {
 
   function row(e) {
     const name = displayName(e.key, prefix);
-    const checked = state.selected.has(e.key);
     const check = !e.deleted && h("input", {
-      type: "checkbox", checked, "aria-label": `Select ${name}`,
-      onchange: () => { check.checked ? state.selected.add(e.key) : state.selected.delete(e.key); paint(); },
+      type: "checkbox", "aria-label": `Select ${name}`,
+      onchange: () => { check.checked ? state.selected.add(e.key) : state.selected.delete(e.key); mark(); },
     });
     const nameCell = e.folder
       ? h("a", { class: "name-cell", href: bucketHref(bucket, e.key) }, icon("folder", "icon folder-icon"), h("span", { class: "truncate" }, name.replace(/\/$/, "")))
       : h("button", { class: `name-cell link-button${e.deleted ? " deleted" : ""}`, onclick: () => openDetails(e) },
         icon(isImage(e.key) ? "image" : "file"), h("span", { class: "truncate", title: name }, name),
         e.deleted ? h("span", { class: "pill warn" }, "Deleted") : classPill(e.storageClass));
-    return h("tr", { class: [checked && "selected", state.active === e.key && "active", e.versions && "has-versions"].filter(Boolean).join(" ") },
+    return h("tr", { class: e.versions ? "has-versions" : "" },
       h("td", { class: "col-check" }, check),
       h("td", {}, nameCell),
       h("td", { class: "col-size num muted" }, e.empty ? "Empty" : e.folder || e.deleted ? "—" : formatBytes(e.size)),
@@ -1153,6 +1190,7 @@ function browserView(bucket, prefix) {
         versioningOf.set(bucket, versioning);
         paintVersioning();
         Object.assign(state, { folders: page.folders, objects: page.objects ?? [], versions: page.versions ?? [], next: page.next });
+        drawn.clear();
         const live = new Set([...state.objects, ...state.versions.filter((v) => v.latest && !v.marker)].map((o) => o.key));
         for (const k of [...state.selected]) {
           if (!state.folders.includes(k) && !live.has(k)) state.selected.delete(k);
@@ -1196,14 +1234,14 @@ function browserView(bucket, prefix) {
   function closeDetails() {
     drawer.hidden = true;
     state.active = null;
-    paint();
+    mark();
   }
 
   // `refresh` paints the drawer again after its key's versions changed, keeping what it shows
   // until the new state is read rather than flashing the skeleton.
   async function openDetails(entry, { refresh = false } = {}) {
     state.active = entry.key;
-    paint();
+    mark();
     const name = displayName(entry.key, prefix);
     const props = h("dl", { class: "props" }, loadingRows(4));
     const preview = h("div", { class: "preview" });
@@ -1480,13 +1518,10 @@ function browserView(bucket, prefix) {
         for await (const key of s3.allKeys(bucket, folder)) all.push(key);
       }
       let failed = 0;
-      await pool(all, 8, async (key) => {
-        try {
-          await s3.deleteObject(bucket, key);
-        } catch {
-          failed++;
-        }
-      });
+      const batches = Array.from({ length: Math.ceil(all.length / 1000) }, (_, i) => all.slice(i * 1000, (i + 1) * 1000));
+      for (const batch of batches) {
+        failed += await s3.deleteObjects(bucket, batch.map((key) => ({ key }))).then((errors) => errors.length, () => batch.length);
+      }
       // The folder's own marker, if one was created; a folder that only held objects is gone.
       await pool(folders, 4, (f) => s3.deleteObject(bucket, f).catch(() => {}));
       folders.forEach((f) => madeFolders.delete(`${bucket}/${f}`));
@@ -1638,6 +1673,7 @@ const uploads = {
   collapsed: false,
   // Keeps the file being uploaded in view until the user scrolls the list themselves.
   follow: true,
+  latest: null,
   asking: Promise.resolve(),
   scheduled: false,
   autoClear: null,
@@ -1662,7 +1698,12 @@ const uploads = {
     this.items.push(...items);
     this.build();
     this.follow = true;
-    this.list.append(...items.map((item) => this.row(item)));
+    for (let i = 0; i < items.length; i += 100) {
+      const rows = items.slice(i, i + 100);
+      const group = h("ul", { class: "upload-rows" }, rows.map((item) => this.row(item)));
+      group.style.setProperty("--rows", rows.length);
+      this.list.append(group);
+    }
     this.update();
     pool(items, 3, (item) => this.run(item)).then(() => {
       onDone();
@@ -1680,7 +1721,7 @@ const uploads = {
     if (item.status === "cancelled") return;
     item.status = "uploading";
     this.paintItem(item);
-    if (this.follow) item.li.scrollIntoView({ block: "nearest" });
+    this.latest = item;
     try {
       for (;;) {
         // Asked first, so a large file is not sent only to be refused; the write is still
@@ -1776,7 +1817,7 @@ const uploads = {
       },
     }, icon("chevron"));
     this.close = h("button", { class: "icon-button small", "aria-label": "Clear uploads", onclick: () => this.clear() }, icon("close"));
-    this.list = h("ul", { class: "upload-list" });
+    this.list = h("div", { class: "upload-list" });
     // Only the user's own scrolling stops the list from following the uploads.
     const stop = () => { this.follow = false; };
     for (const e of ["wheel", "touchmove", "keydown", "pointerdown"]) this.list.addEventListener(e, stop, { passive: true });
@@ -1793,6 +1834,7 @@ const uploads = {
     clearTimeout(this.autoClear);
     for (const item of this.items) item.controller?.abort();
     this.items = [];
+    this.latest = null;
     this.panel?.remove();
     this.panel = null;
   },
@@ -1867,6 +1909,7 @@ const uploads = {
     this.panel.classList.toggle("collapsed", this.collapsed);
     this.toggle.setAttribute("aria-expanded", String(!this.collapsed));
     this.toggle.setAttribute("aria-label", this.collapsed ? "Restore uploads" : "Minimize uploads");
+    if (this.follow) this.latest?.li.scrollIntoView({ block: "nearest" });
   },
 };
 

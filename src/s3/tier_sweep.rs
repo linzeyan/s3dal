@@ -219,7 +219,6 @@ async fn sweep_tier(
         }
         let modified = match entry.metadata().last_modified() {
             Some(t) => Some(SystemTime::from(t)),
-            // fs lists names only.
             None => match tier.op.stat(entry.path()).await {
                 Ok(m) => m.last_modified().map(SystemTime::from),
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,

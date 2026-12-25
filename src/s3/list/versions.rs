@@ -14,22 +14,21 @@ use opendal::{Metadata, Operator};
 use s3s::dto::*;
 use s3s::{S3Response, S3Result, s3_error};
 
-use super::source::{prefix_dir, sorted_children};
+use super::page::Bounds;
+use super::source::{Children, prefix_dir};
 use super::{MAX_KEYS, STAT_CONCURRENCY, echoed_delimiter, non_empty, url_encode};
 use crate::error::{Ctx, map};
 use crate::meta;
 use crate::s3::version::{self, Entry, NULL};
 use crate::s3::{S3Dal, acl, naming};
 
-/// The files below `root` whose paths, relative to it, start with `prefix` and are not below
-/// `lower`, in byte order. Each directory is sorted with its subdirectories named `name/`, which
+/// The files below `root` whose paths, relative to it, are within `bounds`, in byte order. Each directory is sorted with its subdirectories named `name/`, which
 /// gives the global byte order of the paths, as the bucket walk relies on.
 struct Walk<'a> {
     op: &'a Operator,
     root: String,
-    prefix: String,
-    lower: String,
-    stack: Vec<std::vec::IntoIter<(String, Metadata)>>,
+    bounds: Bounds,
+    stack: Vec<Children>,
 }
 
 impl<'a> Walk<'a> {
@@ -40,41 +39,33 @@ impl<'a> Walk<'a> {
         prefix: String,
         lower: String,
     ) -> S3Result<Self> {
-        let first = sorted_children(op, &root, start).await?;
+        let bounds = Bounds {
+            prefix,
+            from: lower,
+        };
+        let first = Children::read(op, &root, start, &bounds).await?;
         Ok(Self {
             op,
             root,
-            prefix,
-            lower,
-            stack: vec![first.into_iter()],
+            bounds,
+            stack: vec![first],
         })
     }
 
     async fn next(&mut self) -> S3Result<Option<String>> {
         while let Some(children) = self.stack.last_mut() {
-            let Some((path, meta)) = children.next() else {
+            let next = children.next(self.op, &self.root, &self.bounds).await?;
+            let Some((path, meta)) = next else {
                 self.stack.pop();
                 continue;
             };
-            if meta.is_dir() {
-                if self.may_hold(&path) {
-                    let below = sorted_children(self.op, &self.root, &path).await?;
-                    self.stack.push(below.into_iter());
-                }
-            } else if path.starts_with(&self.prefix) && path >= self.lower {
+            if meta.is_file() {
                 return Ok(Some(path));
             }
+            let below = Children::read(self.op, &self.root, &path, &self.bounds).await?;
+            self.stack.push(below);
         }
         Ok(None)
-    }
-
-    /// Whether a path below `dir` can start with the prefix and lie at or after `lower`.
-    fn may_hold(&self, dir: &str) -> bool {
-        let prefixed = dir.starts_with(&self.prefix) || self.prefix.starts_with(dir);
-        // Every path below `dir` starts with it, so if `lower` is greater and does not, it is
-        // greater than all of them.
-        let before = self.lower.as_str() > dir && !self.lower.starts_with(dir);
-        prefixed && !before
     }
 }
 
@@ -289,60 +280,103 @@ async fn collect(dal: &S3Dal, bucket: &str, q: Query<'_>, lines: &mut Vec<Line>)
     let mut next_arc = next_archived(&mut archived).await?;
     let mut last_prefix: Option<String> = None;
     loop {
-        let key = match (&next_cur, &next_arc) {
-            (None, None) => return Ok(false),
-            (Some(c), None) => c.clone(),
-            (None, Some((a, _))) => a.clone(),
-            (Some(c), Some((a, _))) => c.min(a).clone(),
-        };
-        let has_current = next_cur.as_ref() == Some(&key);
-        if has_current {
-            next_cur = next_current(&mut current).await?;
-        }
-        let mut entries = Vec::new();
-        while let Some((k, _)) = &next_arc
-            && *k == key
-        {
-            let (_, entry) = next_arc.take().expect("checked above");
-            entries.push(entry);
-            next_arc = next_archived(&mut archived).await?;
-        }
+        // As much as fills the page, if every current object is there when it is stat'ed.
+        let mut batch = Vec::new();
+        let mut expected = 0;
+        while lines.len() + expected <= q.max_keys {
+            let key = match (&next_cur, &next_arc) {
+                (None, None) => break,
+                (Some(c), None) => c.clone(),
+                (None, Some((a, _))) => a.clone(),
+                (Some(c), Some((a, _))) => c.min(a).clone(),
+            };
+            let has_current = next_cur.as_ref() == Some(&key);
+            if has_current {
+                next_cur = next_current(&mut current).await?;
+            }
+            let mut entries = Vec::new();
+            while let Some((k, _)) = &next_arc
+                && *k == key
+            {
+                let (_, entry) = next_arc.take().expect("checked above");
+                entries.push(entry);
+                next_arc = next_archived(&mut archived).await?;
+            }
 
-        if let Some(group) = common_prefix(q.prefix, q.delimiter, &key) {
-            // A group the marker lies in or after was listed already.
-            let listed = last_prefix.as_deref() == Some(group)
-                || (!q.key_marker.is_empty() && group <= q.key_marker);
-            if !listed {
+            if let Some(group) = common_prefix(q.prefix, q.delimiter, &key) {
+                // A group the marker lies in or after was listed already.
+                let listed = last_prefix.as_deref() == Some(group)
+                    || (!q.key_marker.is_empty() && group <= q.key_marker);
+                if !listed {
+                    batch.push(Found::Prefix(group.to_owned()));
+                    expected += 1;
+                    last_prefix = Some(group.to_owned());
+                }
+                continue;
+            }
+            expected += usize::from(has_current) + entries.len();
+            batch.push(Found::Key {
+                key,
+                has_current,
+                entries,
+            });
+        }
+        if batch.is_empty() {
+            return Ok(false);
+        }
+        let mut found = futures::stream::iter(batch)
+            .map(|found| found_lines(dal, bucket, &q, found))
+            .buffered(STAT_CONCURRENCY);
+        while let Some(more) = found.try_next().await? {
+            for line in more {
                 if lines.len() == q.max_keys {
                     return Ok(true);
                 }
-                lines.push(Line::Prefix(group.to_owned()));
-                last_prefix = Some(group.to_owned());
+                lines.push(line);
             }
-            continue;
-        }
-
-        let mut key_lines = key_versions(dal, bucket, &key, has_current, entries).await?;
-        if key == q.key_marker {
-            // The key marker alone resumes after the key; with a version marker, after that
-            // version of it. One that is gone by now resumes after the key.
-            let after = q.version_marker.and_then(|m| {
-                key_lines.iter().position(
-                    |l| matches!(l, Line::Version { id, .. } | Line::Marker { id, .. } if id == m),
-                )
-            });
-            key_lines = match after {
-                Some(i) => key_lines.split_off(i + 1),
-                None => Vec::new(),
-            };
-        }
-        for line in key_lines {
-            if lines.len() == q.max_keys {
-                return Ok(true);
-            }
-            lines.push(line);
         }
     }
+}
+
+/// What the walks found next, before the stat that tells the current version's id.
+enum Found {
+    Key {
+        key: String,
+        has_current: bool,
+        entries: Vec<Entry>,
+    },
+    Prefix(String),
+}
+
+async fn found_lines(
+    dal: &S3Dal,
+    bucket: &str,
+    q: &Query<'_>,
+    found: Found,
+) -> S3Result<Vec<Line>> {
+    let (key, has_current, entries) = match found {
+        Found::Prefix(prefix) => return Ok(vec![Line::Prefix(prefix)]),
+        Found::Key {
+            key,
+            has_current,
+            entries,
+        } => (key, has_current, entries),
+    };
+    let mut lines = key_versions(dal, bucket, &key, has_current, entries).await?;
+    if key == q.key_marker {
+        // The key marker alone resumes after the key; with a version marker, after that version
+        // of it. One that is gone by now resumes after the key.
+        let after = q.version_marker.and_then(|m| {
+            lines.iter().position(
+                |l| matches!(l, Line::Version { id, .. } | Line::Marker { id, .. } if id == m),
+            )
+        });
+        lines = match after {
+            Some(i) => lines.split_off(i + 1),
+            None => Vec::new(),
+        };
+    }
+    Ok(lines)
 }
 
 /// The CommonPrefix `key` folds into: the prefix and the key up to and including the first

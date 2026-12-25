@@ -376,9 +376,8 @@ async fn count(dal: &S3Dal, dir: &str) -> S3Result<Counted> {
     Ok(counted)
 }
 
-/// [`count`] on fs, straight from the filesystem: OpenDAL's fs lister does not stat what it
-/// lists, so it knows no sizes, and a stat through it each would be a trip through the blocking
-/// pool per object. Links are followed as OpenDAL's stat follows them, but not into directories.
+/// [`count`] on fs, straight from the filesystem: OpenDAL's fs lister takes two trips through the
+/// blocking pool per object. Links are followed as OpenDAL's stat follows them, but not into directories.
 #[cfg(unix)]
 fn walk(root: &std::path::Path, tiered: bool) -> std::io::Result<Counted> {
     let mut counted = Counted::default();

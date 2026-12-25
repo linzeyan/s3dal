@@ -683,6 +683,7 @@ pub(super) async fn delete_object(
         &input.bucket,
         &input.key,
         input.version_id.as_deref(),
+        None,
         cond,
         state,
         tracked,

@@ -171,6 +171,10 @@ mod made {
         Arc::new(Semaphore::new((cores / 2).max(1)))
     });
 
+    /// KiB of sources in memory at once, waiting for a decode slot included: twice the largest
+    /// one. Every request read its own first, and a folder of large photos took gigabytes.
+    static SOURCES: Semaphore = Semaphore::const_new((2 * MAX_SOURCE / 1024) as usize);
+
     /// The output formats, in the order the cache is looked in.
     #[derive(Clone, Copy)]
     enum Ext {
@@ -246,11 +250,13 @@ mod made {
                 Err(err) => return Err(map(err, Ctx::Other)),
             }
         }
-        let content = match &source.content {
-            Some(content) => content.clone(),
-            None => read(dal, source).await?,
+        let content = async {
+            match &source.content {
+                Some(content) => Ok(content.clone()),
+                None => read(dal, source).await,
+            }
         };
-        let thumb = render(content, size, TIMEOUT).await?;
+        let thumb = render(content, source.obj.content_length, size, TIMEOUT).await?;
         // Kept for the next request; one that cannot be kept, a key too long for the backend's
         // names say, is still served, and made again next time.
         let path = format!("{holder}{stem}.{}", thumb.ext.name());
@@ -277,10 +283,21 @@ mod made {
             .map_err(|err| map(err, Ctx::ObjectRead))
     }
 
-    /// Decodes and scales `content` on the blocking pool, with at most [`DECODES`] at once, and
-    /// gives up after `timeout`.
-    async fn render(content: Bytes, size: u32, timeout: Duration) -> S3Result<Thumbnail> {
+    /// Decodes and scales `content`, of `len` bytes, on the blocking pool, with at most
+    /// [`DECODES`] at once and [`SOURCES`] read, and gives up after `timeout`.
+    async fn render(
+        content: impl Future<Output = S3Result<Bytes>>,
+        len: u64,
+        size: u32,
+        timeout: Duration,
+    ) -> S3Result<Thumbnail> {
         let work = async {
+            let kib = u32::try_from(len.div_ceil(1024)).unwrap_or(u32::MAX);
+            let held = SOURCES
+                .acquire_many(kib)
+                .await
+                .map_err(S3Error::internal_error)?;
+            let content = content.await?;
             let slot = DECODES
                 .clone()
                 .acquire_owned()
@@ -288,7 +305,9 @@ mod made {
                 .map_err(S3Error::internal_error)?;
             tokio::task::spawn_blocking(move || {
                 let _slot = slot;
-                draw(&content, size)
+                let thumb = draw(&content, size);
+                drop((content, held));
+                thumb
             })
             .await
             .map_err(S3Error::internal_error)?
@@ -494,6 +513,8 @@ mod made {
 
     #[cfg(test)]
     mod tests {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         use super::super::dir;
         use super::*;
 
@@ -518,7 +539,9 @@ mod made {
                 .acquire_many_owned(u32::try_from(DECODES.available_permits()).unwrap())
                 .await
                 .unwrap();
-            let waited = render(Bytes::from(png.clone()), 128, Duration::from_millis(50));
+            let content = Bytes::from(png);
+            let source = || std::future::ready(Ok(content.clone()));
+            let waited = render(source(), 100, 128, Duration::from_millis(50));
             let err = tokio::time::timeout(Duration::from_secs(10), waited)
                 .await
                 .expect("the request waited past its timeout")
@@ -528,8 +551,31 @@ mod made {
             assert_eq!(err.status_code().map(|s| s.as_u16()), Some(503));
             // With a slot free, the same image in time is made.
             drop(busy);
-            let thumb = render(Bytes::from(png), 128, TIMEOUT).await.unwrap();
+            let thumb = render(source(), 100, 128, TIMEOUT).await.unwrap();
             assert_eq!(decode(&thumb.bytes).width(), 64);
+        }
+
+        #[tokio::test]
+        async fn regression_fb20261225d_a_folder_of_large_photos_is_not_read_all_at_once() {
+            // Every request read its photo before it waited for a decode slot: the grid of a
+            // folder of 40 MB photos took the server to two gigabytes.
+            let png = Bytes::from(encode(&DynamicImage::new_rgb8(64, 64), ImageFormat::Png));
+            let (reading, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let photos = (0..12).map(|_| {
+                let read = async {
+                    let now = reading.fetch_add(1, Ordering::Relaxed) + 1;
+                    most.fetch_max(now, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    reading.fetch_sub(1, Ordering::Relaxed);
+                    Ok(png.clone())
+                };
+                render(read, MAX_SOURCE, 128, TIMEOUT)
+            });
+            for thumb in futures::future::join_all(photos).await {
+                thumb.unwrap();
+            }
+            let most = most.into_inner();
+            assert!(most <= 2, "{most} photos of the largest size at once");
         }
 
         #[test]

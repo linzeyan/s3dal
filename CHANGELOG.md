@@ -3,6 +3,26 @@
 All notable changes to s3dal are listed here, in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.1] - 2026-12-25
+
+### Changed
+
+- Console: deleting a folder sends its objects a thousand at a time instead of one by one.
+
+### Fixed
+
+- Overwriting an object in a versioned bucket no longer takes longer with every version it has.
+- Deleting many versions of an object, in one request or by lifecycle, no longer reads the whole
+  list of its versions for each, and one request for all of them no longer makes each current
+  first, a copy on object stores.
+- Listing a folder on fs no longer keeps the name of everything in it in memory.
+- With `--log-level debug` and an HTTP collector, the forwarded log no longer feeds itself.
+- A grid of large photos no longer reads all of them into memory at once.
+- A background job that takes long no longer holds up the others.
+- Console: with thousands of objects loaded, ticking one, opening or closing its details and
+  loading more no longer draw the whole list again, and the keyboard keeps its place in it.
+- Console: uploading thousands of files no longer slows down with the length of the list.
+
 ## [0.4.0] - 2026-11-18
 
 ### Added

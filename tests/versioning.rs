@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
@@ -933,4 +934,131 @@ async fn two_instances_overwriting_one_key_lose_no_version() {
     for (id, body) in &written {
         assert_eq!(&get(&a.client, "k", Some(id)).await.0, body);
     }
+}
+
+#[tokio::test]
+async fn regression_fb20261225a_overwriting_a_key_does_not_slow_down_with_its_versions() {
+    // Every overwrite read all the versions the key had before: a log or a state file written
+    // often in a versioned bucket went from milliseconds to half a second a write.
+    let server = TestServer::start_fs().await;
+    server.create_bucket_dir(BUCKET).await;
+    let client = &server.client;
+    set_versioning(client, BucketVersioningStatus::Enabled).await;
+    for text in ["one", "two"] {
+        put(client, "often", text).await;
+    }
+    // Older versions: copies of the one archived. Their names order newest first.
+    let versions = server.fs_path(&format!(".s3dal/versions/{BUCKET}/often!!"));
+    let one = std::fs::read_dir(&versions).unwrap().next().unwrap();
+    let (one, name) = {
+        let one = one.unwrap();
+        (one.path(), one.file_name().into_string().unwrap())
+    };
+    let seq = u64::from_str_radix(name.split_once('-').unwrap().0, 16).unwrap();
+    for i in 1..6000 {
+        let older = format!("{:016x}-{i:032x}", seq + i);
+        std::fs::copy(&one, versions.join(older)).unwrap();
+    }
+    let (mut often, mut fresh) = (Duration::MAX, Duration::MAX);
+    for i in 0..20 {
+        let key = format!("fresh-{i}");
+        put(client, &key, "first").await;
+        for (key, best) in [("often", &mut often), (key.as_str(), &mut fresh)] {
+            let start = Instant::now();
+            put(client, key, "again").await;
+            *best = start.elapsed().min(*best);
+        }
+    }
+    assert!(
+        often < fresh * 4,
+        "{often:?} over 6000 versions, {fresh:?} over one"
+    );
+}
+
+#[tokio::test]
+async fn regression_fb20261225f_a_batch_of_versions_makes_none_of_them_current_again() {
+    // Deleting all versions of a key, newest first as they are listed, brought each back as the
+    // current one before deleting it as well: 200 versions took 11 s on an S3 upstream. On fs it
+    // shows where none can come back, as `k/below` was written since `k` was deleted.
+    let server = versioned().await;
+    let client = &server.client;
+    for i in 0..5 {
+        put(client, "k", &format!("version {i}")).await;
+    }
+    delete(client, "k", None).await;
+    put(client, "k/below", "kept").await;
+    let mut ids = Vec::new();
+    for found in list_all(client, None, 1000).await {
+        if found.key == "k" {
+            ids.push(found.id);
+        }
+    }
+    assert_eq!(ids.len(), 6);
+    let objects = ids.iter().map(|id| {
+        ObjectIdentifier::builder()
+            .key("k")
+            .version_id(id)
+            .build()
+            .unwrap()
+    });
+    let out = client
+        .delete_objects()
+        .bucket(BUCKET)
+        .delete(
+            Delete::builder()
+                .set_objects(Some(objects.collect()))
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(out.errors().is_empty(), "{:?}", out.errors());
+    let deleted: Vec<_> = out
+        .deleted()
+        .iter()
+        .map(|d| d.version_id().unwrap())
+        .collect();
+    assert_eq!(deleted, ids, "answered in the order sent");
+    let left = list_all(client, None, 1000).await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(get(client, "k/below", None).await.0, "kept");
+}
+
+#[tokio::test]
+async fn a_batch_of_versions_leaves_the_one_below_them_current() {
+    let server = versioned().await;
+    let client = &server.client;
+    put(client, "k", "first").await;
+    let mut ids = Vec::new();
+    for text in ["second", "third"] {
+        ids.extend(delete(client, "k", None).await.0);
+        ids.extend(put(client, "k", text).await);
+    }
+    assert_eq!(ids.len(), 4);
+    let batch = |ids: Vec<String>| async move {
+        let objects = ids.into_iter().map(|id| {
+            ObjectIdentifier::builder()
+                .key("k")
+                .version_id(id)
+                .build()
+                .unwrap()
+        });
+        let delete = Delete::builder().set_objects(Some(objects.collect()));
+        let sent = client.delete_objects().bucket(BUCKET);
+        let out = sent.delete(delete.build().unwrap()).send().await.unwrap();
+        assert!(out.errors().is_empty(), "{:?}", out.errors());
+    };
+    batch(ids).await;
+    assert_eq!(get(client, "k", None).await.0, "first");
+
+    // The same below two delete markers, both of which go.
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.extend(delete(client, "k", None).await.0);
+    }
+    ids.reverse();
+    batch(ids).await;
+    assert_eq!(get(client, "k", None).await.0, "first");
+    assert_eq!(list_all(client, None, 1000).await.len(), 1);
 }

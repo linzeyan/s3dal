@@ -9,8 +9,9 @@
 //! reads more than the page needs, and neither decides what the page holds: that is
 //! [`PageBuilder`]'s job.
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -19,9 +20,10 @@ use opendal::options::ListOptions;
 use opendal::{Entry, Lister, Metadata, MetadataBuilder, Operator};
 use s3s::S3Result;
 
-use super::page::{Page, PageBuilder, Query};
+use super::MAX_KEYS;
+use super::page::{Bounds, Page, PageBuilder, Query};
 use crate::error::{Ctx, map};
-use crate::s3::fs::is_fs;
+use crate::s3::fs::{each_entry, is_fs};
 use crate::s3::{S3Dal, naming};
 
 /// Entries of a CommonPrefix group read past its first key before seeking past the rest. A seek
@@ -227,9 +229,10 @@ async fn walk(
     let query = page.query();
     // Proofs read ahead on fs (see `fs_files_below`), by directory.
     let mut proven: HashMap<String, Option<(String, Metadata)>> = HashMap::new();
-    let mut stack = vec![sorted_children(op, bucket_dir, start).await?.into_iter()];
+    let bounds = query.bounds();
+    let mut stack = vec![Children::read(op, bucket_dir, start, &bounds).await?];
     while let Some(children) = stack.last_mut() {
-        let Some((path, meta)) = children.next() else {
+        let Some((path, meta)) = children.next(op, bucket_dir, &bounds).await? else {
             stack.pop();
             continue;
         };
@@ -238,8 +241,6 @@ async fn walk(
         }
         if meta.is_file() {
             page.offer(&path, meta);
-        } else if !query.may_list_below(&path) {
-            continue;
         } else if let Some(prefix) = query.common_prefix(&path) {
             // A group of a delimiter other than `/` can span several directories (`a-1/` and
             // `a-2/` for `-`); once one of them proved it, the others add nothing.
@@ -247,7 +248,7 @@ async fn walk(
                 let proof = match proven.remove(&path) {
                     Some(proof) => proof,
                     None if is_fs(op) => {
-                        let dirs = to_prove(query, path, children.as_slice(), page.room());
+                        let dirs = to_prove(query, path, children.read_ahead(), page.room());
                         let mut found = fs_files_below(op, proofs, bucket_dir, &dirs)
                             .await?
                             .into_iter();
@@ -262,51 +263,158 @@ async fn walk(
                 }
             }
         } else {
-            stack.push(sorted_children(op, bucket_dir, &path).await?.into_iter());
+            stack.push(Children::read(op, bucket_dir, &path, &bounds).await?);
         }
     }
     Ok(())
 }
 
-/// One directory's files and subdirectories, as paths relative to the bucket, in key order.
-pub(super) async fn sorted_children(
-    op: &Operator,
-    bucket_dir: &str,
-    dir: &str,
-) -> S3Result<Vec<(String, Metadata)>> {
-    #[cfg(test)]
-    tests::record_listing(dir);
-    let path = format!("{bucket_dir}{dir}");
-    let entries = if is_fs(op) {
-        fs_entries(op, path, |_| false).await
-    } else {
-        op.list(&path)
+/// An entry of a directory: its path relative to the bucket, a directory's ending in `/`, and
+/// what the backend's listing told, which is nothing on fs.
+type Child = (String, Option<Metadata>);
+
+/// Entries of an fs directory kept from one read of it: the marker, a page, the item after it,
+/// and the entry that is taken before the page is seen to be full. One fewer, and every page of
+/// a flat directory reads it twice.
+const CHUNK: usize = MAX_KEYS + 3;
+
+/// One directory's files and subdirectories within some [`Bounds`], in key order.
+///
+/// A page needs a thousand of them, and a directory can hold millions: on fs one read keeps only
+/// the first [`CHUNK`]. A listing that gets past those, because few of them made it onto the
+/// page, reads the directory again for the ones after, eight times as many each time.
+pub(super) struct Children {
+    dir: String,
+    read: std::vec::IntoIter<Child>,
+    /// The last of `read` where the directory holds more after it, and how many to read then.
+    more: Option<(String, usize)>,
+}
+
+impl Children {
+    pub(super) async fn read(
+        op: &Operator,
+        bucket_dir: &str,
+        dir: &str,
+        bounds: &Bounds,
+    ) -> S3Result<Self> {
+        Self::read_after(op, bucket_dir, dir, bounds, None, CHUNK).await
+    }
+
+    async fn read_after(
+        op: &Operator,
+        bucket_dir: &str,
+        dir: &str,
+        bounds: &Bounds,
+        after: Option<&str>,
+        chunk: usize,
+    ) -> S3Result<Self> {
+        #[cfg(test)]
+        tests::record_listing(dir);
+        let path = format!("{bucket_dir}{dir}");
+        let (read, more) = if is_fs(op) {
+            let root = PathBuf::from(op.info().root());
+            let skip = bucket_dir.len();
+            let after = after.map(str::to_owned);
+            let bounds = bounds.clone();
+            let (names, more) = blocking(move || {
+                first_children(&root, &path, skip, chunk, |rel| {
+                    after.as_deref().is_none_or(|after| rel > after) && bounds.hold(rel)
+                })
+            })
             .await
-            .map(|entries| entries.into_iter().map(Entry::into_parts).collect())
-    };
-    let mut children: Vec<(String, Metadata)> = entries
-        .map_err(backend)?
-        .into_iter()
-        .filter_map(|(path, meta)| {
-            let rel = path.strip_prefix(bucket_dir)?;
-            // The listing includes `dir` itself; other entry kinds (symlinks, sockets) cannot
-            // be objects.
-            (rel != dir && (meta.is_file() || meta.is_dir())).then(|| (rel.to_owned(), meta))
+            .map_err(backend)?;
+            let last = names.last().filter(|_| more).cloned();
+            let read = names.into_iter().map(|name| (name, None)).collect();
+            (read, last.map(|last| (last, chunk * 8)))
+        } else {
+            let listed = op.list(&path).await.map_err(backend)?;
+            let mut read: Vec<Child> = listed
+                .into_iter()
+                .map(Entry::into_parts)
+                .filter_map(|(path, meta)| {
+                    let rel = path.strip_prefix(bucket_dir)?;
+                    // The listing includes `dir` itself; other entry kinds (symlinks, sockets)
+                    // cannot be objects.
+                    (rel != dir && (meta.is_file() || meta.is_dir()) && bounds.hold(rel))
+                        .then(|| (rel.to_owned(), Some(meta)))
+                })
+                .collect();
+            read.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            (read, None)
+        };
+        Ok(Self {
+            dir: dir.to_owned(),
+            read: read.into_iter(),
+            more,
         })
-        .collect();
-    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    Ok(children)
+    }
+
+    /// The next one; the arguments are those of [`Children::read`].
+    pub(super) async fn next(
+        &mut self,
+        op: &Operator,
+        bucket_dir: &str,
+        bounds: &Bounds,
+    ) -> S3Result<Option<(String, Metadata)>> {
+        if self.read.as_slice().is_empty()
+            && let Some((after, chunk)) = self.more.take()
+        {
+            let dir = std::mem::take(&mut self.dir);
+            *self = Self::read_after(op, bucket_dir, &dir, bounds, Some(&after), chunk).await?;
+        }
+        Ok(self.read.next().map(|(path, meta)| {
+            let meta = meta.unwrap_or_else(|| fs_metadata(&path));
+            (path, meta)
+        }))
+    }
+
+    /// Those after the last one returned that are read already.
+    fn read_ahead(&self) -> &[Child] {
+        self.read.as_slice()
+    }
+}
+
+/// The first `count` paths `take` accepts in the backend directory `path`, in byte order, and
+/// whether it accepts more. A path is given to `take`, and returned, without its first `skip`
+/// bytes.
+fn first_children(
+    root: &Path,
+    path: &str,
+    skip: usize,
+    count: usize,
+    take: impl Fn(&str) -> bool,
+) -> io::Result<(Vec<String>, bool)> {
+    let mut first: BinaryHeap<String> = BinaryHeap::new();
+    let mut more = false;
+    each_entry(root, path, |path| {
+        let rel = &path[skip..];
+        if take(rel) {
+            if first.len() < count {
+                first.push(rel.to_owned());
+            } else {
+                more = true;
+                if let Some(mut last) = first.peek_mut()
+                    && rel < last.as_str()
+                {
+                    last.clear();
+                    last.push_str(rel);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok((first.into_sorted_vec(), more))
 }
 
 /// `first`, a directory whose CommonPrefix needs proving, and the directories after it among
 /// `rest`, its siblings in key order, that will need proving too: one per group, and only as
 /// far as the page can reach, counting every sibling as an item it may take. The walk descends
 /// into the next directory that does not fold, so the read-ahead stops there.
-fn to_prove(query: &Query, first: String, rest: &[(String, Metadata)], room: usize) -> Vec<String> {
+fn to_prove(query: &Query, first: String, rest: &[Child], room: usize) -> Vec<String> {
     let mut group = query.common_prefix(&first).map(str::to_owned);
     let mut dirs = vec![first];
-    for (path, meta) in rest.iter().take(room.saturating_sub(1)) {
-        if !meta.is_dir() || !query.may_list_below(path) {
+    for (path, _) in rest.iter().take(room.saturating_sub(1)) {
+        if !path.ends_with('/') {
             continue;
         }
         let Some(prefix) = query.common_prefix(path) else {
@@ -396,7 +504,7 @@ async fn fs_files_below(
 }
 
 /// The proof at backend path `path`, if it is still a file. Not followed if it became a
-/// symlink, as the directory read would not take one (see [`read_fs_dir`]).
+/// symlink, as the directory read would not take one (see [`each_entry`]).
 fn still_a_file(root: &Path, bucket_dir: &str, path: String) -> Option<(String, Metadata)> {
     let found = std::fs::symlink_metadata(root.join(&path)).ok()?;
     let key = path.strip_prefix(bucket_dir)?;
@@ -416,13 +524,18 @@ fn fs_file_below(
     let mut pending = vec![dir.to_owned()];
     while let Some(dir) = pending.pop() {
         listed.push(dir.clone());
-        let entries = read_fs_dir(root, &format!("{bucket_dir}{dir}"), |path| {
-            is_key(bucket_dir, path)
-        })?;
-        for (path, meta) in entries {
-            if let Some(proof) = proof_or_subdir(bucket_dir, &dir, path, meta, &mut pending) {
-                return Ok(Some(proof));
+        let mut proof = None;
+        each_entry(root, &format!("{bucket_dir}{dir}"), |path| {
+            let meta = fs_metadata(path);
+            proof = proof_or_subdir(bucket_dir, &dir, path.to_owned(), meta, &mut pending);
+            if proof.is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
+        })?;
+        if proof.is_some() {
+            return Ok(proof);
         }
     }
     Ok(None)
@@ -453,68 +566,14 @@ fn is_key(bucket_dir: &str, path: &str) -> bool {
         .is_some_and(|rel| naming::validate_key(rel).is_ok())
 }
 
-/// The files and directories in the backend directory `path`, named as OpenDAL lists them,
-/// read straight from the filesystem, up to the first file `stop_at` accepts.
-///
-/// OpenDAL's fs lister stats every entry, each in a blocking task of its own, for a size and
-/// mtime the listing never uses: fs keeps the ETag in xattrs, so every key a page returns is
-/// stat'ed again anyway. The walk reads whole directories, so each page of a 10,000-key
-/// directory paid 10,000 such stats, where readdir alone gives names and types. The lister also
-/// trims trailing whitespace off a directory's name, so the keys below `a /` were never listed.
-async fn fs_entries(
-    op: &Operator,
-    path: String,
-    stop_at: impl Fn(&str) -> bool + Send + 'static,
-) -> opendal::Result<Vec<(String, Metadata)>> {
-    let root = PathBuf::from(op.info().root());
-    blocking(move || read_fs_dir(&root, &path, stop_at)).await
-}
-
-/// The body of [`fs_entries`], run on the blocking pool.
-fn read_fs_dir(
-    root: &Path,
-    path: &str,
-    stop_at: impl Fn(&str) -> bool,
-) -> io::Result<Vec<(String, Metadata)>> {
-    let entries = match std::fs::read_dir(root.join(path)) {
-        Ok(entries) => entries,
-        // As OpenDAL lists them: a directory that is gone, or a file, holds nothing.
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(Vec::new());
-        }
-        Err(err) => return Err(err),
-    };
-    let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        // Keys are UTF-8, so no other name can be an object or lead to one.
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        // Not followed, as OpenDAL does not: a symlink is neither, and is no object.
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        if file_type.is_dir() {
-            found.push((format!("{path}{name}/"), MetadataBuilder::dir().build()));
-        } else if file_type.is_file() {
-            let file = format!("{path}{name}");
-            let stop = stop_at(&file);
-            // The size is left unread: every fs key the page returns is stat'ed (see above).
-            found.push((file, MetadataBuilder::file(0).build()));
-            if stop {
-                break;
-            }
-        }
+/// What the listing knows of the fs entry at `path`. The size is left out: every key a page
+/// returns is stat'ed (see [`each_entry`]).
+fn fs_metadata(path: &str) -> Metadata {
+    if path.ends_with('/') {
+        MetadataBuilder::dir().build()
+    } else {
+        MetadataBuilder::file(0).build()
     }
-    Ok(found)
 }
 
 /// Runs a directory read on the blocking pool, its errors as OpenDAL's.
@@ -803,6 +862,55 @@ mod tests {
         for delimiter in [false, true] {
             let (names, _) = walk_page(&op, &query("", delimiter, None, 1000)).await;
             assert_eq!(names, ["k"], "delimiter {delimiter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_read_in_chunks_gives_every_entry_once_in_order() {
+        // A page keeps the first thousand entries of a directory and reads it again for more. A
+        // slip at a chunk's end loses or repeats a key only in directories larger than a page.
+        let root = tempfile::tempdir().unwrap();
+        let files: Vec<String> = (0..60).map(|i| format!("d/k{:02}", i * 7 % 60)).collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let op = fs_bucket(root.path(), &files, &["d/k1", "d/k30-", "d/z"]);
+        let mut all: Vec<String> = files.iter().map(|f| (*f).to_owned()).collect();
+        all.extend(["d/k1/", "d/k30-/", "d/z/"].map(str::to_owned));
+        all.sort_unstable();
+        for (prefix, from) in [("", ""), ("d/k", "d/k1/x"), ("d/k3", ""), ("d/", "d/k58")] {
+            let bounds = Bounds {
+                prefix: prefix.to_owned(),
+                from: from.to_owned(),
+            };
+            let expected: Vec<&String> = all.iter().filter(|path| bounds.hold(path)).collect();
+            for chunk in [1, 2, 3, expected.len(), expected.len() + 1] {
+                let mut children = Children::read_after(&op, "b/", "d/", &bounds, None, chunk)
+                    .await
+                    .unwrap();
+                let mut got = Vec::new();
+                while let Some((path, meta)) = children.next(&op, "b/", &bounds).await.unwrap() {
+                    assert_eq!(meta.is_dir(), path.ends_with('/'));
+                    got.push(path);
+                }
+                assert_eq!(
+                    got.iter().collect::<Vec<_>>(),
+                    expected,
+                    "{bounds:?}, {chunk}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_from_the_middle_of_a_large_directory_reads_it_once() {
+        // Reading a million names is what such a page costs, so twice is twice the time.
+        let root = tempfile::tempdir().unwrap();
+        let files: Vec<String> = (0..CHUNK * 2).map(|i| format!("{i:04}")).collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let op = fs_bucket(root.path(), &files, &[]);
+        for marker in [None, Some("0500")] {
+            let (page, listed) = walk_page(&op, &query("", false, marker, MAX_KEYS)).await;
+            assert_eq!(page.len(), MAX_KEYS);
+            assert_eq!(listed, [""], "after {marker:?}");
         }
     }
 

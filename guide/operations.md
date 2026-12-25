@@ -146,7 +146,8 @@ there) is replaced by another within about 80 seconds, and the new holder runs t
 catching up. Each process start is a new holder, with a random id. On fs, which one process
 serves, the lease holds within the process. The lease guards against wasted work, not against
 harm: the jobs are safe to run twice, which instances whose clocks are more than 20 seconds
-apart could do.
+apart could do. The jobs do not wait for each other: a lifecycle run that moves a bucket into a
+tier for hours holds up neither the usage count nor the sweeps.
 
 ## Bucket usage
 
@@ -299,8 +300,9 @@ comes whole.
 
   No thumbnail is kept for a refused one. Half the CPU cores decode at once; the other
   requests wait for one of them, so a grid of photos never takes every core from the requests
-  for other objects. A decode that runs past the 20 seconds keeps its decoder until it ends,
-  since it cannot be stopped midway; the request has its answer already.
+  for other objects. Originals waiting for one take at most 128 MiB of memory together; the
+  others are read once there is room. A decode that runs past the 20 seconds keeps its decoder
+  until it ends, since it cannot be stopped midway; the request has its answer already.
 - **Memory**: a decode holds the whole image, 3 bytes a pixel (4 with alpha), so a 50
   megapixel one takes about 150 MB, and the peak is about that times the decoders. Measured on
   a release build on 18 cores (9 decoders): 16 concurrent thumbnails of different 7071 × 7071

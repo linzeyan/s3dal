@@ -1358,10 +1358,19 @@ a.name-cell:hover .truncate,
 .upload-list {
   margin: 0;
   padding: 4px 0;
-  list-style: none;
   overflow-y: auto;
   overscroll-behavior: contain;
   border-top: 1px solid var(--border);
+}
+
+/* A hundred rows, skipped while out of view: laid out and painted whole on every change, a list
+   of thousands took longer than the uploads. */
+.upload-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  content-visibility: auto;
+  contain-intrinsic-height: auto calc(var(--rows) * 42px);
 }
 
 .uploads.collapsed .upload-list {

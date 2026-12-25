@@ -10,8 +10,9 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures::TryStreamExt;
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use opendal::options::{ReadOptions, WriteOptions};
 use opendal::raw::new_std_io_error;
@@ -111,7 +112,6 @@ pub(super) async fn has_versions(dal: &S3Dal, bucket: &str) -> S3Result<bool> {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(map(err, Ctx::Bucket)),
     };
-    use futures::TryStreamExt;
     while let Some(entry) = lister.try_next().await.map_err(|e| map(e, Ctx::Bucket))? {
         if entry.metadata().is_file() {
             return Ok(true);
@@ -343,25 +343,78 @@ impl Entry {
             .get(..16)
             .and_then(|s| u64::from_str_radix(s, 16).ok())
             .unwrap_or(u64::MAX);
-        UNIX_EPOCH + std::time::Duration::from_nanos(u64::MAX - seq)
+        UNIX_EPOCH + Duration::from_nanos(u64::MAX - seq)
     }
 }
 
 /// The archived versions and markers of `key`, newest first.
 pub(super) async fn entries(dal: &S3Dal, bucket: &str, key: &str) -> S3Result<Vec<Entry>> {
     let holder = holder(bucket, key);
-    let listed = match dal.op.list(&holder).await {
-        Ok(listed) => listed,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(map(err, Ctx::Other)),
-    };
-    let mut entries: Vec<Entry> = listed
+    let mut entries: Vec<Entry> = fs::names(&dal.op, &holder)
+        .await
+        .map_err(|err| map(err, Ctx::Other))?
         .iter()
-        .filter(|e| e.metadata().is_file())
-        .filter_map(|e| Entry::parse(&holder, e.name()))
+        .filter_map(|name| Entry::parse(&holder, name))
         .collect();
     entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
+}
+
+/// How far the clock that named an entry may be from the one that dated the object it is of.
+const CLOCKS_APART: Duration = Duration::from_secs(10 * 60);
+
+/// Whether the version `id` that is current as the object `m` at `path` has an archived entry
+/// already, left by a commit that failed after making it. Every overwrite asks, and a key can
+/// have any number of versions, so this does not read them all: on fs an entry is a link to the
+/// object's own file, and elsewhere one made well before the object was written is of another
+/// version, as are all that sort after it.
+async fn is_archived(
+    dal: &S3Dal,
+    bucket: &str,
+    key: &str,
+    path: &str,
+    id: &str,
+    m: &Metadata,
+) -> S3Result<bool> {
+    let is_it = |e: &Entry| !e.marker && e.id == id;
+    if !dal.profile.ordered_list {
+        #[cfg(unix)]
+        if fs::is_fs(&dal.op) {
+            let file = PathBuf::from(dal.op.info().root()).join(path);
+            let linked = fs::blocking(move || {
+                use std::os::unix::fs::MetadataExt;
+                let found = std::fs::metadata(&file).map_err(new_std_io_error)?;
+                Ok(found.nlink() > 1)
+            })
+            .await
+            .map_err(|err| map(err, Ctx::Other))?;
+            if !linked {
+                return Ok(false);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        return Ok(entries(dal, bucket, key).await?.iter().any(is_it));
+    }
+    let holder = holder(bucket, key);
+    let mut lister = match dal.op.lister(&holder).await {
+        Ok(lister) => lister,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(map(err, Ctx::Other)),
+    };
+    let written = m.last_modified().map(SystemTime::from);
+    while let Some(found) = lister.try_next().await.map_err(|e| map(e, Ctx::Other))? {
+        let Some(entry) = Entry::parse(&holder, found.name()) else {
+            continue;
+        };
+        if is_it(&entry) {
+            return Ok(true);
+        }
+        if written.is_some_and(|written| entry.made() + CLOCKS_APART < written) {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 /// The id of the version a current object is.
@@ -397,13 +450,12 @@ pub(super) async fn archive(
     let current = store::stat_existing(dal, path)
         .await?
         .filter(Metadata::is_file);
-    let entries = entries(dal, bucket, key).await?;
     if let Some(m) = &current {
         let obj = meta::resolve(&dal.profile, m);
         let id = obj.version_id.clone().unwrap_or_else(|| NULL.to_owned());
         // In a suspended bucket a write or delete replaces the `null` version: it is gone.
         let kept = !(state == Versioning::Suspended && id == NULL);
-        if kept && !entries.iter().any(|e| !e.marker && e.id == id) {
+        if kept && !is_archived(dal, bucket, key, path, &id, m).await? {
             let to = format!("{}{}-{id}", holder(bucket, key), dal.versions.next_seq());
             keep(dal, path, &to, m, &obj).await?;
         }
@@ -414,6 +466,7 @@ pub(super) async fn archive(
     }
     if state == Versioning::Suspended {
         // What the write or marker that follows becomes is the `null` version, the only one.
+        let entries = entries(dal, bucket, key).await?;
         for e in entries.iter().filter(|e| e.id == NULL) {
             if (tracked || dal.has_tiers()) && !e.marker {
                 gone = gone.plus(entry_usage(dal, bucket, key, e, removals).await?);
@@ -665,13 +718,15 @@ pub(super) struct Deleted {
 /// version it held is archived (or, a `null` one in a suspended bucket, removed). With one, that
 /// version or marker is removed for good, and removing the latest makes the one below it current.
 /// With `tracked`, an archived version removed is stat'ed for its size. The tier objects of the
-/// cold versions removed for good are noted in `removals`, for the caller to remove.
+/// cold versions removed for good are noted in `removals`, for the caller to remove. `listed` is
+/// for a caller that removes several versions of the key: its [`entries`], read before.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn delete(
     dal: &S3Dal,
     bucket: &str,
     key: &str,
     version_id: Option<&str>,
+    listed: Option<&[Entry]>,
     cond: DeleteCondition<'_>,
     state: Versioning,
     tracked: bool,
@@ -706,7 +761,7 @@ pub(super) async fn delete(
             }
             Some(id) => {
                 delete_version(
-                    dal, bucket, key, &path, current, id, cond, tracked, removals,
+                    dal, bucket, key, &path, current, id, listed, cond, tracked, removals,
                 )
                 .await?
             }
@@ -777,6 +832,7 @@ async fn delete_version(
     path: &str,
     current: Option<Metadata>,
     id: &str,
+    listed: Option<&[Entry]>,
     cond: DeleteCondition<'_>,
     tracked: bool,
     removals: &Removals,
@@ -795,7 +851,16 @@ async fn delete_version(
         let gone = Usage::object(obj.content_length);
         return Ok((removed_version(false, Some(gone)), !promoted));
     }
-    let entries = entries(dal, bucket, key).await?;
+    // A version is where it was listed, or gone. Whether a marker is the latest may have changed
+    // since, and with it what becomes current.
+    let read;
+    let entries = match listed {
+        Some(listed) if listed.iter().any(|e| e.id == id && !e.marker) => listed,
+        _ => {
+            read = entries(dal, bucket, key).await?;
+            &read
+        }
+    };
     let Some(entry) = entries.iter().find(|e| e.id == id).cloned() else {
         // AWS answers a version that does not exist with 204, conditions or not (ceph's
         // `test_delete_object_version_if_match`): a retried delete of a version must not fail,
@@ -833,10 +898,7 @@ async fn delete_version(
     let was_latest = current.is_none() && entries.first().is_some_and(|e| e.path == entry.path);
     if was_latest {
         promote(dal, bucket, key, path, None).await?;
-    } else if entries
-        .iter()
-        .all(|e| e.id == id && e.marker == entry.marker)
-    {
+    } else {
         prune_holder(dal, bucket, key).await;
     }
     Ok((removed_version(entry.marker, Some(gone)), false))

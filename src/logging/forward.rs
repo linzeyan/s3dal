@@ -10,6 +10,7 @@
 //! counted. Both are reported on stderr, which is not forwarded, so the report never loops back
 //! into the queue.
 
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -384,6 +385,12 @@ impl Flush {
     }
 }
 
+thread_local! {
+    /// Set on the sending thread. At debug its HTTP client logs every request it makes, and
+    /// each of those lines would be one more to send.
+    static SENDING: Cell<bool> = const { Cell::new(false) };
+}
+
 /// One line as tracing wrote it, JSON, and when: a line sent minutes late, after the collector
 /// came back, keeps the time it happened.
 struct Line {
@@ -407,7 +414,10 @@ pub fn start(url: &str) -> Result<(Forwarder, Flush), String> {
     let (counter, sent) = (dropped.clone(), progress.clone());
     std::thread::Builder::new()
         .name("s3dal-log-forward".into())
-        .spawn(move || run(collector, &lines, &counter, &sent, &shown))
+        .spawn(move || {
+            SENDING.set(true);
+            run(collector, &lines, &counter, &sent, &shown);
+        })
         .map_err(|e| format!("cannot start the log forwarding thread: {e}"))?;
     let forwarder = Forwarder {
         queue,
@@ -421,6 +431,9 @@ pub struct ForwardWriter<'a>(&'a Forwarder);
 
 impl Write for ForwardWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if SENDING.get() {
+            return Ok(buf.len());
+        }
         let line = Line {
             at: SystemTime::now(),
             json: buf.to_vec(),

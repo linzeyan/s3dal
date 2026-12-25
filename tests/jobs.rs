@@ -139,3 +139,59 @@ async fn the_stale_upload_sweep_runs_on_the_lease_holder_only() {
         runner.abort();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_fb20261225b_a_job_that_takes_long_holds_up_no_other() {
+    // One loop ran the jobs in turn: while a bucket was moved into a tier, for hours, nothing
+    // counted what the buckets hold, and quotas were enforced against old numbers.
+    let settings = Settings {
+        stale_upload_age: Some(Duration::from_secs(3600)),
+        usage_scan_interval: Some(Duration::from_millis(100)),
+        ..Settings::default()
+    };
+    let server = TestServer::start_on(Backend::fs().await, settings).await;
+    server.create_bucket_dir("bkt").await;
+    let upload = server
+        .client
+        .create_multipart_upload()
+        .bucket("bkt")
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    // Reading a pipe waits for its writer, so the stale-upload sweep, the first job, stands here.
+    let record = server.fs_path(&format!(
+        ".s3dal/uploads/bkt/{}/upload.json",
+        upload.upload_id().unwrap()
+    ));
+    std::fs::remove_file(&record).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&record)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let runner = Runner::new(server.dal.clone()).with_lease(Duration::from_millis(300));
+    let runner = tokio::spawn(runner.run());
+    let scans = || {
+        let metrics = server.dal.metrics().render();
+        let count = "s3dal_job_duration_seconds_count{job=\"usage-scan\",outcome=\"ok\"} ";
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(count)?.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    let started = std::time::Instant::now();
+    while scans() < 3 && started.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ran = scans();
+    runner.abort();
+    // Lets the read go, which the runtime waits for.
+    std::fs::write(&record, "").unwrap();
+    assert!(
+        ran >= 3,
+        "{ran} usage scans while the stale-upload sweep waited"
+    );
+}
