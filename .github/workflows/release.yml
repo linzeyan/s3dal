@@ -1,12 +1,15 @@
 name: release
 
 # A version tag, which `make publish` pushes once the crate is on crates.io, publishes the Docker
-# image to ghcr.io for amd64 and arm64. Each architecture is built on a runner of its own, not
-# under emulation, and served from before anything is pushed: CI only ever runs the amd64 image.
+# image to ghcr.io for amd64 and arm64, and a GitHub release with binaries for Linux and macOS.
+# Each architecture is built on a runner of its own, not under emulation, and served from before
+# anything is pushed: CI only ever runs the amd64 image. Started by hand (Actions, "release",
+# "Run workflow"), it only builds, signs and tests the binaries, and publishes nothing.
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,8 +18,41 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
+  changes:
+    name: something to release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Something to release since the previous tag
+        if: github.ref_type == 'tag'
+        run: |
+          skip=(--exclude '*-*')
+          if [[ $GITHUB_REF_NAME == *-* ]]; then skip=(); fi
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*.*' "${skip[@]}" HEAD^ 2>/dev/null) || exit 0
+          diff=$(git diff --no-renames "$prev" HEAD -- . ':(exclude,glob)*.md' ':(exclude,glob)**/README*.md' \
+            ':(exclude,glob)LICENSE*' ':!docs' ':!site')
+          if ! awk '/^(\+\+\+|---) / { next }
+              /^Binary files / { found = 1 }
+              /^[+-]/ && tolower($0) !~ /^[+-][ \t]*(value )?[<"]?[a-z_]*version[a-z_]*[">]*[ \t,:=]*["v]*[0-9]|^[+-][ \t]*<string>[0-9.]+<\/string>/ { found = 1 }
+              END { exit !found }' <<<"$diff"; then
+            echo "::error::only documents, the website or the version number changed since $prev: nothing to release"
+            exit 1
+          fi
+      # The image is labelled with the tag's version, and the archives are named after it, so it
+      # must be the one the binary reports.
+      - name: Tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          test "$GITHUB_REF_NAME" = "v$version"
+
   image:
     name: image (${{ matrix.platform }})
+    needs: changes
+    if: github.ref_type == 'tag'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -31,27 +67,6 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Something to release since the previous tag
-        run: |
-          skip=(--exclude '*-*')
-          if [[ $GITHUB_REF_NAME == *-* ]]; then skip=(); fi
-          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*.*' "${skip[@]}" HEAD^ 2>/dev/null) || exit 0
-          diff=$(git diff --no-renames "$prev" HEAD -- . ':(exclude,glob)*.md' ':(exclude,glob)**/README*.md' \
-            ':(exclude,glob)LICENSE*' ':!docs' ':!site')
-          if ! awk '/^(\+\+\+|---) / { next }
-              /^Binary files / { found = 1 }
-              /^[+-]/ && tolower($0) !~ /^[+-][ \t]*(value )?[<"]?[a-z_]*version[a-z_]*[">]*[ \t,:=]*["v]*[0-9]|^[+-][ \t]*<string>[0-9.]+<\/string>/ { found = 1 }
-              END { exit !found }' <<<"$diff"; then
-            echo "::error::only documents, the website or the version number changed since $prev: nothing to release"
-            exit 1
-          fi
-      # The image is labelled with the tag's version, which must be the one the binary reports.
-      - name: Tag matches Cargo.toml
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          test "$GITHUB_REF_NAME" = "v$version"
       - uses: docker/setup-buildx-action@v4
       - uses: docker/metadata-action@v6
         id: meta
@@ -139,3 +154,118 @@ jobs:
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<<"$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "$IMAGE@sha256:%s " *)
       - run: docker buildx imagetools inspect "$IMAGE:${{ steps.meta.outputs.version }}"
+
+  binary:
+    name: binary (${{ matrix.target }})
+    needs: changes
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu there is a runner for: a binary needs the glibc it was linked with,
+          # or a later one.
+          - target: linux-amd64
+            runner: ubuntu-22.04
+          - target: linux-arm64
+            runner: ubuntu-22.04-arm
+          - target: darwin-arm64
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      # As in the Dockerfile.
+      - uses: dtolnay/rust-toolchain@1.96
+      - name: Build
+        run: cargo build --release --locked --bin s3dal
+      # The licenses require their texts to travel with the binary. about.toml names the image's
+      # targets; a macOS binary has other crates in it.
+      - name: Collect the license texts
+        run: |
+          cargo install cargo-about --version 0.9.2 --locked --features cli
+          cargo about generate --locked -c docker/about.toml -o THIRD-PARTY-LICENSES \
+            --target "$(rustc -vV | sed -n 's/^host: //p')" docker/about.hbs
+      - name: Import the Developer ID certificate
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: bash .github/scripts/macos-notarize.sh import
+      # A bare binary cannot carry the notarization ticket; Gatekeeper looks it up online by the
+      # signature, so the notarized zip itself is not what ships.
+      - name: Sign and notarize
+        if: runner.os == 'macOS'
+        env:
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
+            --keychain "$SIGN_KEYCHAIN" target/release/s3dal
+          ditto -c -k target/release/s3dal "$RUNNER_TEMP/s3dal.zip"
+          bash .github/scripts/macos-notarize.sh submit "$RUNNER_TEMP/s3dal.zip"
+          codesign --verify --strict --check-notarization -R=notarized --verbose=2 target/release/s3dal
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          name=s3dal-$version-${{ matrix.target }}
+          mkdir -p "dist/$name"
+          cp target/release/s3dal LICENSE NOTICE THIRD-PARTY-LICENSES "dist/$name"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+      - name: Serve from the archive
+        env:
+          S3DAL_ACCESS_KEY: ci-access
+          S3DAL_SECRET_KEY: ci-secret-key
+        run: |
+          mkdir "$RUNNER_TEMP/unpacked" "$RUNNER_TEMP/objects"
+          tar -C "$RUNNER_TEMP/unpacked" --strip-components 1 -xzf dist/*.tar.gz
+          "$RUNNER_TEMP/unpacked/s3dal" --version
+          "$RUNNER_TEMP/unpacked/s3dal" serve --backend fs --backend-opt "root=$RUNNER_TEMP/objects" &
+          status=$(curl -s -o /dev/null -w '%{http_code}' --retry 10 --retry-all-errors \
+            --retry-delay 1 http://127.0.0.1:9000/)
+          kill -INT $!
+          wait $!
+          test "$status" = 403
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: create the release
+    needs: [binary, manifest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: binary-*
+          merge-multiple: true
+      # The changelog's section for this version, its wrapped lines joined: GitHub keeps line
+      # breaks in release notes.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          {
+            printf '```sh\ndocker pull %s:%s\ncargo install --locked s3dal --version %s\n```\n\n' \
+              "$IMAGE" "$version" "$version"
+            echo "Or unpack a binary: macOS on Apple silicon, signed and notarized; Linux with glibc 2.35 or later (Ubuntu 22.04, Debian 12)."
+            awk -v h="## [$version]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md |
+              awk '/^  [^ ]/ { printf " %s", substr($0, 3); next }
+                { printf "%s%s", (NR > 1 ? "\n" : ""), $0 } END { print "" }'
+          } > notes.md
+          cat notes.md
+          pre=()
+          if [[ $version == *-* ]]; then pre=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md "${pre[@]}"

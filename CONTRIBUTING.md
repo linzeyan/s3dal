@@ -126,7 +126,10 @@ build with Rust 1.96; building the Docker image, serving from it, and
 by hand (Actions, "s3-tests", "Run workflow"). It uploads the resulting `compat/` directory as an
 artifact and never commits it. `.github/workflows/release.yml` runs on a version tag: it builds
 the Docker image for amd64 and arm64, each on a runner of that architecture, serves from each,
-and only then pushes them to `ghcr.io/linzeyan/s3dal` as the version, `X.Y` and `latest`.
+and only then pushes them to `ghcr.io/linzeyan/s3dal` as the version, `X.Y` and `latest`. It also
+builds binaries for Linux (amd64 and arm64, glibc 2.35 or later) and macOS (arm64, signed and
+notarized), serves from each, and creates the GitHub release with them and the changelog's
+section. Started by hand, it only builds and tests the binaries.
 
 ## Releasing
 
@@ -148,7 +151,7 @@ whose message is the changelog section; the commits it replaced stay on the bran
 `git reset --soft pre-squash-vX.Y.Z` bring the commits back with the release's files staged.
 The push itself is a fast-forward. A version on
 crates.io can only be yanked, so `make publish` asks first, and pushes the tag, which publishes
-the image, only after the crate is up.
+the image and the GitHub release, only after the crate is up.
 
 ## Conventions
 
