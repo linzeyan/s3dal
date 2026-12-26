@@ -3,7 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
+    paths: &inputs
+      - ".dockerignore"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - "docker-compose.yml"
+      - "docker/**"
+      - "scripts/**"
+      - "src/**"
+      - "tests/**"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths: *inputs
 
 permissions:
   contents: read
